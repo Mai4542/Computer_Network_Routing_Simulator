@@ -1,47 +1,45 @@
-def merge(arr, l, m, r, key=None):
-    n1 = m - l + 1
-    n2 = r - m
+def merge(array, left, middle, right, key=None):
+    left_size = middle - left + 1
+    right_size = right - middle
 
-    L = [0] * n1
-    R = [0] * n2
+    left_half = [0] * left_size
+    right_half = [0] * right_size
 
-    for i in range(n1):
-        L[i] = arr[l + i]
-    for j in range(n2):
-        R[j] = arr[m + 1 + j]
+    for i in range(left_size):
+        left_half[i] = array[left + i]
+    for j in range(right_size):
+        right_half[j] = array[middle + 1 + j]
 
     i = j = 0
-    k = l
+    k = left
 
-    while i < n1 and j < n2:
-        left_value = key(L[i]) if key is not None else L[i]
-        right_value = key(R[j]) if key is not None else R[j]
+    while i < left_size and j < right_size:
+        left_value = key(left_half[i]) if key is not None else left_half[i]
+        right_value = key(right_half[j]) if key is not None else right_half[j]
         if left_value <= right_value:
-            arr[k] = L[i]
+            array[k] = left_half[i]
             i += 1
         else:
-            arr[k] = R[j]
+            array[k] = right_half[j]
             j += 1
         k += 1
 
-    while i < n1:
-        arr[k] = L[i]
+    while i < left_size:
+        array[k] = left_half[i]
         i += 1
         k += 1
-    while j < n2:
-        arr[k] = R[j]
+    while j < right_size:
+        array[k] = right_half[j]
         j += 1
         k += 1
 
-def _merge_sort(arr, l, r, key=None):
-    if l < r:
-        m = l + (r - l) // 2
-        _merge_sort(arr, l, m, key)
-        _merge_sort(arr, m + 1, r, key)
-        merge(arr, l, m, r, key)
+def _merge_sort(array, left, right, key=None):
+    if left < right:
+        middle = left + (right - left) // 2
+        _merge_sort(array, left, middle, key)
+        _merge_sort(array, middle + 1, right, key)
+        merge(array, left, middle, right, key)
 
 def merge_sort(items, key=None):
-    result = items[:]
-    _merge_sort(result, 0, len(result) - 1, key)
-    return result
+    _merge_sort(items, 0, len(items) - 1, key)
 
