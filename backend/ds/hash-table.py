@@ -1,5 +1,7 @@
 class HashTable :
     def __init__(self,capacity=16):
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
         self.capacity = capacity
         self.size = 0
         self.buckets = [[] for _ in range(capacity)]
