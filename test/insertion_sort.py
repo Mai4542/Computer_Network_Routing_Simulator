@@ -11,4 +11,3 @@ def insertion_sort_test():
     print(bench.get_result())
 
 
-insertion_sort_test()
