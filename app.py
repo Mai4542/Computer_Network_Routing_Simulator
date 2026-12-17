@@ -2,7 +2,8 @@
 
 Works identically on both Streamlit Community Cloud and locally:
 uses a bidirectional Streamlit Component bridge (no localhost HTTP server,
-no Mixed Content, no `Failed to fetch`).
+no Mixed Content, no `Failed to fetch`), with a VS Code-style resizable
+terminal/inspector panel.
 
 Run locally from repository root:
     py -m streamlit run app.py
@@ -939,7 +940,7 @@ button,input,select{font:inherit;color:inherit;}
 /* Right pane */
 .main-pane{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;}
 .canvas-pane{
-  position:relative;flex:1;min-height:220px;overflow:hidden;
+  position:relative;flex:1;min-height:0;overflow:hidden;
   background-color:#05070a;
   background-image:
     linear-gradient(to right, rgba(255,255,255,0.03) 1px, transparent 1px),
@@ -994,20 +995,37 @@ button,input,select{font:inherit;color:inherit;}
 .zbtn:hover{background:#151c27;color:#fff;}
 .zbtn.active{color:#60a5fa;background:#0e1e36;}
 
-/* Bottom JSON inspector */
+/* Bottom JSON inspector (VS Code-style resizable panel) */
+.main-pane.insp-max .canvas-pane{display:none;}
 .inspector{
-  flex:0 0 180px;background:#06080c;
+  position:relative;
+  flex:0 0 auto;height:180px;background:#06080c;
   border-top:1px solid var(--border);
   display:flex;flex-direction:column;min-height:36px;
 }
-.inspector.collapsed{flex:0 0 36px;}
+.inspector.collapsed{height:36px !important;}
+.inspector.maximized{flex:1 1 auto;height:auto !important;border-top:none;}
+.insp-resizer{
+  position:absolute;top:-3px;left:0;right:0;height:7px;
+  cursor:ns-resize;z-index:30;background:transparent;
+  transition:background 0.12s ease;
+}
+.insp-resizer:hover,.inspector.dragging .insp-resizer{
+  background:rgba(59,130,246,0.75);
+}
+.inspector.collapsed .insp-resizer,
+.inspector.maximized .insp-resizer{display:none;}
+body.resizing-insp,body.resizing-insp *{
+  cursor:ns-resize !important;user-select:none !important;
+}
+body.resizing-insp #netSvg{pointer-events:none !important;}
 .insp-hdr{
   height:36px;flex:0 0 36px;
   background:#0a0d12;border-bottom:1px solid #181e28;
   display:flex;align-items:center;justify-content:space-between;
-  padding:0 14px;cursor:pointer;user-select:none;
+  padding:0 14px;cursor:pointer;user-select:none;gap:10px;
 }
-.insp-left{display:flex;align-items:center;gap:10px;font-family:var(--mono);font-size:12px;overflow:hidden;}
+.insp-left{display:flex;align-items:center;gap:10px;font-family:var(--mono);font-size:12px;overflow:hidden;min-width:0;}
 .insp-prompt{color:#596271;font-weight:700;}
 .insp-method{
   color:#60a5fa;background:#0c2038;border:1px solid #1d3c63;
@@ -1016,8 +1034,15 @@ button,input,select{font:inherit;color:inherit;}
 .insp-url{color:#e6edf3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .insp-ok{color:#10b981;font-weight:600;white-space:nowrap;}
 .insp-ok.err{color:#f87171;}
-.insp-right{display:flex;align-items:center;gap:10px;font-family:var(--mono);font-size:11.5px;color:#848d9a;white-space:nowrap;}
-.insp-body{flex:1;overflow:auto;padding:10px 16px;font-family:var(--mono);font-size:12px;line-height:1.58;}
+.insp-right{display:flex;align-items:center;gap:6px;font-family:var(--mono);font-size:11.5px;color:#848d9a;white-space:nowrap;}
+.insp-btn{
+  width:24px;height:24px;border:none;border-radius:4px;
+  background:transparent;color:#848d9a;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;
+  font-size:14px;line-height:1;
+}
+.insp-btn:hover{background:#1a2230;color:#f3f6fa;}
+.insp-body{flex:1;overflow:auto;padding:10px 16px 46px 16px;font-family:var(--mono);font-size:12px;line-height:1.58;}
 .inspector.collapsed .insp-body{display:none;}
 .jk{color:#79c0ff;}.js{color:#34d399;}.jn{color:#f59e0b;}.jb{color:#c084fc;}.jp{color:#8b949e;}
 .insp-body::-webkit-scrollbar{width:6px;height:6px;}
@@ -1123,6 +1148,7 @@ button,input,select{font:inherit;color:inherit;}
       </div>
 
       <section class="inspector" id="inspector">
+        <div class="insp-resizer" id="inspResizer" title="Drag to resize"></div>
         <div class="insp-hdr" id="inspHdr">
           <div class="insp-left">
             <span class="insp-prompt">&gt;_</span>
@@ -1132,7 +1158,12 @@ button,input,select{font:inherit;color:inherit;}
           </div>
           <div class="insp-right">
             <span id="inspMs">0.000 ms</span>
-            <span id="inspChev">⌄</span>
+            <button class="insp-btn" id="inspMaxBtn" type="button" title="Maximize panel">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+            </button>
+            <button class="insp-btn" id="inspToggleBtn" type="button" title="Collapse panel">
+              <span id="inspChev">⌄</span>
+            </button>
           </div>
         </div>
         <pre class="insp-body" id="inspBody"></pre>
@@ -1208,6 +1239,8 @@ const state = {
   nodePos: {},
   scale: 1, tx: 0, ty: 0,
   inspOpen: true,
+  inspMax: false,
+  inspHeight: 180,
   insp: { method: 'GET', url: '', ok: true, status: '200 OK', ms: 0, body: {} },
 };
 
@@ -2130,12 +2163,120 @@ document.getElementById('zPath').onclick = e => {
   renderCanvas();
 };
 
-document.getElementById('inspHdr').onclick = () => {
-  state.inspOpen = !state.inspOpen;
-  document.getElementById('inspector').classList.toggle('collapsed', !state.inspOpen);
-  document.getElementById('inspChev').textContent = state.inspOpen ? '⌄' : '⌃';
-  setTimeout(fitView, 120);
+/* VS Code-style resizable terminal/inspector panel */
+const mainPaneEl = document.querySelector('.main-pane');
+const inspectorEl = document.getElementById('inspector');
+const inspResizerEl = document.getElementById('inspResizer');
+const inspMaxBtnEl = document.getElementById('inspMaxBtn');
+const inspToggleBtnEl = document.getElementById('inspToggleBtn');
+const inspChevEl = document.getElementById('inspChev');
+
+const ICON_MAX = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
+const ICON_RESTORE = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
+
+function syncInspectorUi(refit = true) {
+  inspectorEl.classList.toggle('collapsed', !state.inspOpen);
+  inspectorEl.classList.toggle('maximized', state.inspOpen && state.inspMax);
+  mainPaneEl.classList.toggle('insp-max', state.inspOpen && state.inspMax);
+
+  if (state.inspOpen && !state.inspMax) {
+    const paneH = mainPaneEl.clientHeight || 0;
+    if (paneH > 150) {
+      state.inspHeight = Math.max(70, Math.min(state.inspHeight, paneH - 90));
+    }
+    inspectorEl.style.height = `${state.inspHeight}px`;
+  } else {
+    inspectorEl.style.height = '';
+  }
+
+  inspMaxBtnEl.innerHTML = state.inspMax ? ICON_RESTORE : ICON_MAX;
+  inspMaxBtnEl.title = state.inspMax ? 'Restore panel size' : 'Maximize panel';
+  inspChevEl.textContent = state.inspOpen ? '⌄' : '⌃';
+  inspToggleBtnEl.title = state.inspOpen ? 'Collapse panel' : 'Expand panel';
+
+  if (refit && !(state.inspOpen && state.inspMax)) {
+    requestAnimationFrame(fitView);
+  }
+}
+
+function toggleInspectorCollapse() {
+  if (state.inspOpen) {
+    state.inspOpen = false;
+    state.inspMax = false;
+  } else {
+    state.inspOpen = true;
+  }
+  syncInspectorUi(true);
+}
+
+function toggleInspectorMaximize() {
+  if (!state.inspOpen) {
+    state.inspOpen = true;
+    state.inspMax = true;
+  } else {
+    state.inspMax = !state.inspMax;
+  }
+  syncInspectorUi(true);
+}
+
+inspToggleBtnEl.onclick = ev => {
+  ev.stopPropagation();
+  toggleInspectorCollapse();
 };
+inspMaxBtnEl.onclick = ev => {
+  ev.stopPropagation();
+  toggleInspectorMaximize();
+};
+document.getElementById('inspHdr').onclick = ev => {
+  if (ev.target.closest('button')) return;
+  toggleInspectorCollapse();
+};
+
+let inspDragging = false, inspDragStartY = 0, inspStartH = 180;
+inspResizerEl.addEventListener('pointerdown', ev => {
+  if (ev.button !== 0 || !state.inspOpen || state.inspMax) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  inspDragging = true;
+  inspDragStartY = ev.clientY;
+  inspStartH = inspectorEl.getBoundingClientRect().height;
+  inspectorEl.classList.add('dragging');
+  document.body.classList.add('resizing-insp');
+  try {
+    if (inspResizerEl.setPointerCapture) {
+      inspResizerEl.setPointerCapture(ev.pointerId);
+    }
+  } catch (_) {}
+});
+
+window.addEventListener('pointermove', ev => {
+  if (!inspDragging) return;
+  const deltaY = inspDragStartY - ev.clientY;
+  const maxH = Math.max(120, (mainPaneEl.clientHeight || window.innerHeight) - 90);
+  const nextH = Math.max(70, Math.min(maxH, Math.round(inspStartH + deltaY)));
+  state.inspHeight = nextH;
+  inspectorEl.style.height = `${nextH}px`;
+});
+
+function stopInspDrag() {
+  if (!inspDragging) return;
+  inspDragging = false;
+  inspectorEl.classList.remove('dragging');
+  document.body.classList.remove('resizing-insp');
+  requestAnimationFrame(fitView);
+}
+window.addEventListener('pointerup', stopInspDrag);
+window.addEventListener('pointercancel', stopInspDrag);
+
+inspResizerEl.addEventListener('dblclick', ev => {
+  ev.stopPropagation();
+  if (!state.inspOpen || state.inspMax) return;
+  const halfH = Math.round((mainPaneEl.clientHeight || window.innerHeight) * 0.5);
+  state.inspHeight = Math.abs(state.inspHeight - 180) < 20 ? halfH : 180;
+  syncInspectorUi(true);
+});
+
+syncInspectorUi(false);
 
 function activateTopology(key) {
   if (state.simTimer) { clearInterval(state.simTimer); state.simTimer = null; }
@@ -2202,7 +2343,10 @@ document.querySelectorAll('.nav-tab').forEach(btn => {
 });
 window.addEventListener('resize', () => {
   postToStreamlit('streamlit:setFrameHeight', { height: window.innerHeight || 900 });
-  fitView();
+  syncInspectorUi(false);
+  if (!(state.inspOpen && state.inspMax)) {
+    fitView();
+  }
 });
 
 // Receive Python state & action responses from Streamlit
@@ -2324,7 +2468,7 @@ postToStreamlit('streamlit:setFrameHeight', { height: window.innerHeight || 900 
 """
 
 # Write component asset safely into temp folder (never clutters git repo)
-_UI_DIR = os.path.join(tempfile.gettempdir(), "netsim_ele331_component_v4")
+_UI_DIR = os.path.join(tempfile.gettempdir(), "netsim_ele331_component_v5")
 os.makedirs(_UI_DIR, exist_ok=True)
 _HTML_PATH = os.path.join(_UI_DIR, "index.html")
 _existing_html = None
