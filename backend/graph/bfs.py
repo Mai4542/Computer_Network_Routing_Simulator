@@ -1,4 +1,4 @@
-from ds.queue import Queue
+from backend.ds.queue import Queue
 
 def bfs_fewest_hops(graph,source,destination):
     num_vertices = graph.V()

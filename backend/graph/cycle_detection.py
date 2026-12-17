@@ -1,4 +1,5 @@
-from ds.stack import Stack
+from backend.ds.stack import Stack
+
 unvisited = 0 
 in_path = 1
 done = 2

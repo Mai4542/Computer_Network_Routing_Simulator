@@ -1,4 +1,4 @@
-from hash_table import HashTable
+from backend.ds.hash_table import HashTable
 
 class IndexedBinaryHeap:
 
@@ -72,7 +72,7 @@ class IndexedBinaryHeap:
 
     def _swin(self, index):
         parent_index = (index - 1) // 2
-        while index > 0 and self.keys[self.array[index]].compare(self.keys[self.array[parent_index]]) < 0:
+        while index > 0 and self.keys[self.array[index]] < self.keys[self.array[parent_index]]:
             temp = self.array[index]
             self.array[index] = self.array[parent_index]
             self.array[parent_index] = temp
@@ -88,10 +88,10 @@ class IndexedBinaryHeap:
             right = 2 * index + 2
             smallest = left
 
-            if right < len(self.array) and self.keys[self.array[right]].compare(self.keys[self.array[left]]) <= 0:
+            if right < len(self.array) and self.keys[self.array[right]] <= self.keys[self.array[left]]:
                 smallest = right
 
-            if left >= len(self.array) or self.keys[self.array[index]].compare(self.keys[self.array[smallest]]) <= 0:
+            if left >= len(self.array) or self.keys[self.array[index]] <= self.keys[self.array[smallest]]:
                 break
 
             temp = self.array[index]
