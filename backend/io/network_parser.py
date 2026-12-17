@@ -38,8 +38,8 @@ def parse_network(path):
                 if len(words) != 3 :
                     raise ValueError(f"Line {number}: must be three words")
                 
-                name = words[1]
-                device_type = words[2]
+                name = words[1].upper()
+                device_type = words[2].upper()
 
                 if device_type.upper() not in allowed_devices :
                     raise ValueError (f"line {number} Device Error")
@@ -57,17 +57,18 @@ def parse_network(path):
                 if len(words) not in allowed_length :
                     raise ValueError (f"line {number}: Length of Link statment is wrong")
 
-                if len(words) == 5 and words[4] != "DIRECTED":
+                if len(words) == 5 and words[4].upper() != "DIRECTED":
                     raise ValueError (f"line {number}:The Fifth word isn't DIRECTED")
 
-                source = words[1]
-                destination = words[2]
+                source = words[1].upper()
+                destination = words[2].upper()
+                
                 try:
                     cost = float(words[3])
                 except ValueError:
                     raise ValueError(f"Line {number}: cost isn't number")
-                if cost < 0 :
-                    raise ValueError(f"Line {number}: Negative cost")
+                if cost < 0 or cost == float("inf") or cost != cost:
+                    raise ValueError(f"Line {number}: cost is not allowed")
 
                 if len(words) == 5:
                     directed = True
@@ -76,6 +77,10 @@ def parse_network(path):
 
                 if device_names.get(source) is None or device_names.get(destination) is None:
                     raise ValueError(f"line {number}: Device isn't known")
+
+                if source == destination:
+                     continue
+                    
 
                 link = Link(source,destination,cost,directed)
                 links.append(link)
