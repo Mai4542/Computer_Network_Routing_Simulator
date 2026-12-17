@@ -1,4 +1,4 @@
-"""NetSim // ELE331 - Computer Network Routing Simulator.
+"""NetSim // ELE331 - Computer Network Routing Simulator (Fast UI Build).
 
 Run from repository root:
     py -m streamlit run app.py
@@ -44,7 +44,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Full-viewport iframe with zero Streamlit chrome
+# Full-viewport iframe sitting cleanly above any Streamlit chrome
 st.markdown(
     """
     <style>
@@ -60,6 +60,7 @@ st.markdown(
     [data-testid="stSidebar"],
     footer {
       display: none !important;
+      pointer-events: none !important;
     }
     .block-container {
       padding: 0 !important;
@@ -74,7 +75,9 @@ st.markdown(
       border: 0 !important;
       margin: 0 !important;
       padding: 0 !important;
-      z-index: 999 !important;
+      display: block !important;
+      z-index: 999999 !important;
+      pointer-events: auto !important;
       background: #05070a !important;
     }
     </style>
@@ -99,7 +102,6 @@ def _load_bench_class():
 
 BENCH_CLS = _load_bench_class()
 
-# Fallback sample topologies (used only if data/ is empty or as extra demos)
 SAMPLE_MESH = """# demo_mesh.txt (built-in sample) - 8 devices, 11 links, 2 partitions, directed ring R3->R2->R4->R3
 DEVICE R1 ROUTER
 DEVICE R2 ROUTER
@@ -135,8 +137,7 @@ LINK B1 B2 2
 """
 
 # --------------------------------------------------------------------------
-# Backend helpers (serialized via threading lock because network_service
-# holds module-level `_state`)
+# Backend helpers (serialized because network_service holds module `_state`)
 # --------------------------------------------------------------------------
 _LOCK = threading.Lock()
 _LOADED_KEY = None
@@ -196,8 +197,6 @@ def _path_cost(state, path_names):
 
 
 def _build_directed_only_graph(state):
-    """Build a graph with ONLY directed links so bidirectional links don't
-    create trivial 2-cycles when checking cycle_detection.has_cycle()."""
     n = state.directed.V()
     g = DirectedWeightedGraph(n)
     dir_edges = []
@@ -211,9 +210,6 @@ def _build_directed_only_graph(state):
 
 
 def _directed_cycle_overlay_edges(state):
-    """Visual helper ONLY: find directed edges lying on a directed cycle
-    (using Tarjan SCC) so the canvas can highlight them alongside the exact
-    boolean returned by backend.graph.cycle_detection.has_cycle()."""
     dir_g, dir_edges = _build_directed_only_graph(state)
     n = dir_g.V()
     idx_counter = 0
@@ -314,7 +310,6 @@ def _compute_sorted_routing_table_unlocked(state, router):
     t0 = time.perf_counter()
     rname, rows = routing_table(router)
     rows_copy = [list(r) for r in rows]
-    # Sort routing table rows using project's own merge_sort (unreachable last)
     merge_sort(rows_copy, key=lambda r: (float("inf") if r[2] is None else r[2], r[0]))
     out_rows = [[r[0], r[1], _clean_cost(r[2])] for r in rows_copy]
     elapsed = (time.perf_counter() - t0) * 1000.0
@@ -324,7 +319,7 @@ def _compute_sorted_routing_table_unlocked(state, router):
 def _serialize_topology(key, text, is_sample=False):
     global _LOADED_KEY
     with _LOCK:
-        _LOADED_KEY = None  # force fresh parse through load_network
+        _LOADED_KEY = None
         state = _ensure_loaded_unlocked(key, text)
 
         devices = [{"name": name, "type": dtype} for name, dtype in state.devices_info()]
@@ -338,11 +333,11 @@ def _serialize_topology(key, text, is_sample=False):
             for src, dst, cost, directed in state.links_info()
         ]
 
-        # Routing tables for all ROUTER devices (sorted via merge_sort)
+        # Only precompute the FIRST router's routing table (others load on demand)
         tables = {}
-        for d in devices:
-            if d["type"] == "ROUTER":
-                tables[d["name"]] = _compute_sorted_routing_table_unlocked(state, d["name"])
+        routers = [d["name"] for d in devices if d["type"] == "ROUTER"]
+        if routers:
+            tables[routers[0]] = _compute_sorted_routing_table_unlocked(state, routers[0])
 
         # Topology services directly from backend.service.topology_service
         parts = partitions()
@@ -350,14 +345,15 @@ def _serialize_topology(key, text, is_sample=False):
         fl_found, fl_nodes = find_loops()
         dir_has_cycle, dir_cycle_nodes, dir_cycle_edges = _directed_cycle_overlay_edges(state)
 
-        # Precompute all-pairs routes for small topologies so UI feels instant even offline
+        # Only precompute the single default route so startup is instant
         routes = {}
-        if len(devices) <= 25:
-            names = [d["name"] for d in devices]
-            for s in names:
-                for t in names:
-                    for algo in ("dijkstra", "bfs"):
-                        routes[f"{s}||{t}||{algo}"] = _compute_route_unlocked(state, s, t, algo)
+        names = [d["name"] for d in devices]
+        if names:
+            def_src = "R1" if "R1" in names else names[0]
+            def_dst = "R5" if "R5" in names else names[min(len(names) - 1, 2)]
+            routes[f"{def_src}||{def_dst}||dijkstra"] = _compute_route_unlocked(
+                state, def_src, def_dst, "dijkstra"
+            )
 
         return {
             "label": key,
@@ -388,7 +384,7 @@ def _serialize_topology(key, text, is_sample=False):
 
 
 # --------------------------------------------------------------------------
-# Live Benchmarks using the project's own test/bench.py `Bench` class
+# Lazy per-item Benchmarks using the project's own test/bench.py `Bench`
 # --------------------------------------------------------------------------
 def _gen_bench_graph(count, converter=None, min_value=None, max_value=None):
     rng = random.Random(42 + count)
@@ -402,8 +398,147 @@ def _gen_bench_graph(count, converter=None, min_value=None, max_value=None):
     return g
 
 
-def _run_one_bench(key, label, theory_label, subtitle, color, start_count, iterations, fn, theory_fn, generator=None):
+def _bench_merge_sort(values):
+    merge_sort(values)
+
+
+def _bench_hash_table(values):
+    ht = HashTable()
+    for value in values:
+        ht.put(value, value)
+    for value in values:
+        ht.get(value)
+
+
+def _bench_dijkstra(graph):
+    dijkstra(graph, 0)
+
+
+def _bench_insertion_sort(values):
+    insertion_sort(values)
+
+
+def _bench_queue(values):
+    q = Queue()
+    for value in values:
+        q.enqueue(value)
+
+
+def _bench_stack(values):
+    s = Stack()
+    for value in values:
+        s.push(value)
+
+
+_nlogn_ratio = lambda n0, n1: (n1 * math.log2(n1)) / (n0 * math.log2(n0))
+_linear_ratio = lambda n0, n1: n1 / n0
+_quad_ratio = lambda n0, n1: (n1 / n0) ** 2
+
+BENCH_SPECS = {
+    "merge_sort": {
+        "label": "MergeSort",
+        "short": "MergeSort",
+        "theoryLabel": "O(N log N)",
+        "theoryShort": "O(N log N)",
+        "subtitle": "Bench(1000) · 5 iters",
+        "color": "#22d3ee",
+        "start": 1000,
+        "iters": 5,
+        "fn": _bench_merge_sort,
+        "theory_fn": _nlogn_ratio,
+        "generator": None,
+    },
+    "hash_table": {
+        "label": "HashTable (put+get)",
+        "short": "HashTable",
+        "theoryLabel": "O(N) total · O(1)/op",
+        "theoryShort": "O(N)",
+        "subtitle": "Bench(1000) · 5 iters",
+        "color": "#f59e0b",
+        "start": 1000,
+        "iters": 5,
+        "fn": _bench_hash_table,
+        "theory_fn": _linear_ratio,
+        "generator": None,
+    },
+    "dijkstra": {
+        "label": "Dijkstra",
+        "short": "Dijkstra",
+        "theoryLabel": "O((V+E) log V)",
+        "theoryShort": "O((V+E)logV)",
+        "subtitle": "Bench(200) · E=3V · 5 iters",
+        "color": "#a78bfa",
+        "start": 200,
+        "iters": 5,
+        "fn": _bench_dijkstra,
+        "theory_fn": _nlogn_ratio,
+        "generator": _gen_bench_graph,
+    },
+    "insertion_sort": {
+        "label": "InsertionSort",
+        "short": "InsertionSort",
+        "theoryLabel": "O(N²)",
+        "theoryShort": "O(N²)",
+        "subtitle": "Bench(150) · 5 iters",
+        "color": "#f472b6",
+        "start": 150,
+        "iters": 5,
+        "fn": _bench_insertion_sort,
+        "theory_fn": _quad_ratio,
+        "generator": None,
+    },
+    "queue": {
+        "label": "Queue (enqueue)",
+        "short": "Queue",
+        "theoryLabel": "O(N) total · O(1)/op",
+        "theoryShort": "O(N)",
+        "subtitle": "Bench(1000) · 5 iters",
+        "color": "#34d399",
+        "start": 1000,
+        "iters": 5,
+        "fn": _bench_queue,
+        "theory_fn": _linear_ratio,
+        "generator": None,
+    },
+    "stack": {
+        "label": "Stack (push)",
+        "short": "Stack",
+        "theoryLabel": "O(N) total · O(1)/op",
+        "theoryShort": "O(N)",
+        "subtitle": "Bench(1000) · 5 iters",
+        "color": "#60a5fa",
+        "start": 1000,
+        "iters": 5,
+        "fn": _bench_stack,
+        "theory_fn": _linear_ratio,
+        "generator": None,
+    },
+}
+
+BENCH_META = [
+    {
+        "key": k,
+        "label": sp["label"],
+        "short": sp["short"],
+        "theoryLabel": sp["theoryLabel"],
+        "theoryShort": sp["theoryShort"],
+        "subtitle": sp["subtitle"],
+        "color": sp["color"],
+    }
+    for k, sp in BENCH_SPECS.items()
+]
+
+
+def _run_one_bench(key):
+    sp = BENCH_SPECS[key]
+    start_count = sp["start"]
+    iterations = sp["iters"]
+    fn = sp["fn"]
+    theory_fn = sp["theory_fn"]
+    generator = sp["generator"]
+
     sizes = [start_count * (2 ** i) for i in range(iterations)]
+    t_total = time.perf_counter()
     if BENCH_CLS is not None:
         b = BENCH_CLS(start_count, generator=generator)
         b.bench(fn, iterations=iterations)
@@ -444,107 +579,50 @@ def _run_one_bench(key, label, theory_label, subtitle, color, start_count, itera
 
     return {
         "key": key,
-        "label": label,
-        "theoryLabel": theory_label,
-        "subtitle": subtitle,
-        "color": color,
+        "label": sp["label"],
+        "short": sp["short"],
+        "theoryLabel": sp["theoryLabel"],
+        "subtitle": sp["subtitle"],
+        "color": sp["color"],
         "sizes": sizes,
         "rows": rows,
         "meanRatio": mean_ratio,
         "theoryMean": theory_mean,
+        "elapsedMs": round((time.perf_counter() - t_total) * 1000.0, 2),
     }
 
 
-def _run_all_benchmarks():
-    def bench_merge_sort(values):
-        merge_sort(values)
-
-    def bench_hash_table(values):
-        # Exact same workload as test/hash_table_2.py
-        ht = HashTable()
-        for value in values:
-            ht.put(value, value)
-        for value in values:
-            ht.get(value)
-
-    def bench_dijkstra(graph):
-        dijkstra(graph, 0)
-
-    def bench_insertion_sort(values):
-        insertion_sort(values)
-
-    def bench_queue(values):
-        q = Queue()
-        for value in values:
-            q.enqueue(value)
-
-    def bench_stack(values):
-        s = Stack()
-        for value in values:
-            s.push(value)
-
-    nlogn_ratio = lambda n0, n1: (n1 * math.log2(n1)) / (n0 * math.log2(n0))
-    linear_ratio = lambda n0, n1: n1 / n0
-    quad_ratio = lambda n0, n1: (n1 / n0) ** 2
-
-    return {
-        "source": "test/bench.py · Bench" if BENCH_CLS is not None else "time.perf_counter",
-        "items": {
-            "merge_sort": _run_one_bench(
-                "merge_sort", "MergeSort", "O(N log N)",
-                "Bench(2000) · 5 iters", "#22d3ee",
-                2000, 5, bench_merge_sort, nlogn_ratio,
-            ),
-            "hash_table": _run_one_bench(
-                "hash_table", "HashTable (put+get)", "O(N) total · O(1)/op",
-                "Bench(2000) · 5 iters", "#f59e0b",
-                2000, 5, bench_hash_table, linear_ratio,
-            ),
-            "dijkstra": _run_one_bench(
-                "dijkstra", "Dijkstra", "O((V+E) log V)",
-                "Bench(400) · E=3V · 5 iters", "#a78bfa",
-                400, 5, bench_dijkstra, nlogn_ratio, generator=_gen_bench_graph,
-            ),
-            "insertion_sort": _run_one_bench(
-                "insertion_sort", "InsertionSort", "O(N²)",
-                "Bench(200) · 5 iters", "#f472b6",
-                200, 5, bench_insertion_sort, quad_ratio,
-            ),
-            "queue": _run_one_bench(
-                "queue", "Queue (enqueue)", "O(N) total · O(1)/op",
-                "Bench(2000) · 5 iters", "#34d399",
-                2000, 5, bench_queue, linear_ratio,
-            ),
-            "stack": _run_one_bench(
-                "stack", "Stack (push)", "O(N) total · O(1)/op",
-                "Bench(2000) · 5 iters", "#60a5fa",
-                2000, 5, bench_stack, linear_ratio,
-            ),
-        },
-    }
-
-
-def _discover_topologies():
-    """Load real data/*.txt files first; add samples only if needed / distinct."""
-    raw_items = []
+def _data_files_signature():
     data_dir = os.path.join(ROOT, "data")
+    sig = []
     if os.path.isdir(data_dir):
         for fp in sorted(glob.glob(os.path.join(data_dir, "*.txt"))):
-            bn = os.path.basename(fp)
             try:
-                with open(fp, encoding="utf-8", errors="replace") as fh:
-                    txt = fh.read()
-                raw_items.append((bn, txt, False))
+                st_info = os.stat(fp)
+                sig.append((os.path.basename(fp), st_info.st_mtime_ns, st_info.st_size))
             except OSError:
                 pass
+    return tuple(sig)
+
+
+@st.cache_data(show_spinner=False)
+def _discover_topologies_cached(file_sig):
+    raw_items = []
+    data_dir = os.path.join(ROOT, "data")
+    for bn, _, _ in file_sig:
+        fp = os.path.join(data_dir, bn)
+        try:
+            with open(fp, encoding="utf-8", errors="replace") as fh:
+                raw_items.append((bn, fh.read(), False))
+        except OSError:
+            pass
 
     existing_names = {n for n, _, _ in raw_items}
     if not raw_items:
         raw_items.append(("demo_mesh.txt", SAMPLE_MESH, True))
         raw_items.append(("split_net.txt", SAMPLE_SPLIT, True))
-    else:
-        if "demo_mesh.txt" not in existing_names:
-            raw_items.append(("demo_mesh.txt", SAMPLE_MESH, True))
+    elif "demo_mesh.txt" not in existing_names:
+        raw_items.append(("demo_mesh.txt", SAMPLE_MESH, True))
 
     topos = {}
     errors = {}
@@ -560,28 +638,37 @@ def _discover_topologies():
 
 
 # --------------------------------------------------------------------------
-# Localhost JSON API server so Upload, Route, Table, Simulate, and Bench
-# re-run live against the real Python backend.
+# Localhost JSON API server
 # --------------------------------------------------------------------------
 @st.cache_resource
 def _start_local_api():
-    store = {"topos": {}, "texts": {}, "bench": None}
+    store = {
+        "topos": {},
+        "texts": {},
+        "bench": {
+            "source": "test/bench.py · Bench" if BENCH_CLS is not None else "time.perf_counter",
+            "items": {},
+        },
+    }
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return
 
         def _send_json(self, status, payload):
-            raw = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def do_OPTIONS(self):
             self.send_response(204)
@@ -623,13 +710,16 @@ def _start_local_api():
                     return self._send_json(200, res)
 
                 if parsed.path == "/api/bench":
+                    key = qs.get("key", ["merge_sort"])[0]
                     rerun = qs.get("rerun", ["0"])[0] == "1"
-                    if rerun or store["bench"] is None:
-                        t0 = time.perf_counter()
-                        bdata = _run_all_benchmarks()
-                        bdata["elapsedMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
-                        store["bench"] = bdata
-                    return self._send_json(200, store["bench"])
+                    if key not in BENCH_SPECS:
+                        return self._send_json(404, {"error": f"Unknown benchmark: {key}"})
+                    if rerun or key not in store["bench"]["items"]:
+                        item = _run_one_bench(key)
+                        store["bench"]["items"][key] = item
+                    else:
+                        item = store["bench"]["items"][key]
+                    return self._send_json(200, {"source": store["bench"]["source"], "item": item})
 
                 return self._send_json(404, {"error": "Endpoint not found"})
             except ServiceError as exc:
@@ -665,7 +755,7 @@ def _start_local_api():
                             return self._send_json(400, {"error": "max_ttl must be a non-negative integer"})
                     t0 = time.perf_counter()
                     with _LOCK:
-                        state = _ensure_loaded_unlocked(topo, store["texts"][topo])
+                        _ensure_loaded_unlocked(topo, store["texts"][topo])
                         events, delivered, dropped = simulate_packets(requests_list, max_ttl, mode=mode)
                         elapsed = round((time.perf_counter() - t0) * 1000.0, 4)
                     return self._send_json(
@@ -694,32 +784,24 @@ def _start_local_api():
     return {"port": port, "store": store}
 
 
-@st.cache_data(show_spinner=False)
-def _initial_benchmarks():
-    t0 = time.perf_counter()
-    bdata = _run_all_benchmarks()
-    bdata["elapsedMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
-    return bdata
-
-
 API_INFO = _start_local_api()
-TOPOLOGIES, LOAD_ERRORS = _discover_topologies()
+TOPOLOGIES, LOAD_ERRORS = _discover_topologies_cached(_data_files_signature())
 for _k, _v in TOPOLOGIES.items():
-    API_INFO["store"]["topos"][_k] = _v
-    API_INFO["store"]["texts"][_k] = _v["text"]
-if API_INFO["store"]["bench"] is None:
-    API_INFO["store"]["bench"] = _initial_benchmarks()
+    if _k not in API_INFO["store"]["topos"]:
+        API_INFO["store"]["topos"][_k] = _v
+        API_INFO["store"]["texts"][_k] = _v["text"]
 
 BOOTSTRAP = {
     "apiBase": f"http://127.0.0.1:{API_INFO['port']}",
     "defaultTopo": next(iter(TOPOLOGIES.keys())),
     "topologies": TOPOLOGIES,
     "loadErrors": LOAD_ERRORS,
+    "benchMeta": BENCH_META,
     "bench": API_INFO["store"]["bench"],
 }
 
 # --------------------------------------------------------------------------
-# Full-viewport NetSim HTML/CSS/JS Application (no fake JS algorithms)
+# Lightweight Full-Viewport HTML/CSS/JS Application (zero heavy GPU blur)
 # --------------------------------------------------------------------------
 APP_HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -733,18 +815,11 @@ APP_HTML = r"""<!DOCTYPE html>
   --bg:#06080b;
   --chrome:#0a0d12;
   --surface:#0e1219;
-  --surface2:#131822;
   --border:#1d2430;
-  --border-hi:#2c3545;
   --text:#e6edf3;
   --muted:#848d9a;
-  --dim:#596271;
   --blue:#3b82f6;
   --emerald:#10b981;
-  --cyan:#22d3ee;
-  --amber:#f59e0b;
-  --red:#ef4444;
-  --purple:#a78bfa;
   --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   --sans:'Inter',system-ui,-apple-system,Segoe UI,sans-serif;
 }
@@ -793,7 +868,6 @@ button,input,select{font:inherit;color:inherit;}
   height:32px;padding:0 13px;border-radius:7px;
   background:#0e1218;border:1px solid #2c3545;color:#e6edf3;
   font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;
-  transition:background .12s,border-color .12s;
 }
 .btn-upload:hover{background:#151b26;border-color:#445066;}
 
@@ -830,16 +904,15 @@ button,input,select{font:inherit;color:inherit;}
   background:transparent;color:#7f8794;
   display:inline-flex;align-items:center;justify-content:center;gap:4px;
   font-size:11.5px;font-weight:500;cursor:pointer;white-space:nowrap;
-  transition:all .12s ease;padding:0 5px;
+  padding:0 5px;
 }
 .nav-tab:hover{color:#cbd5e1;background:#111620;}
-.nav-tab.active{color:#ffffff;background:#141a24;border-color:#444d5c;box-shadow:inset 0 1px 0 rgba(255,255,255,0.04);}
+.nav-tab.active{color:#ffffff;background:#141a24;border-color:#444d5c;}
 .nav-tab svg{width:14px;height:14px;flex-shrink:0;}
 
 .side-body{flex:1;overflow-y:auto;padding:15px 14px 18px 14px;display:flex;flex-direction:column;gap:13px;}
 .side-body::-webkit-scrollbar{width:5px;}
 .side-body::-webkit-scrollbar-thumb{background:#232b38;border-radius:3px;}
-.side-body::-webkit-scrollbar-track{background:transparent;}
 
 .sec-hdr{display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:600;color:#e6edf3;gap:6px;}
 .sec-sub{font-family:var(--mono);font-size:10.5px;color:var(--muted);font-weight:400;}
@@ -867,7 +940,6 @@ button,input,select{font:inherit;color:inherit;}
   display:flex;align-items:center;gap:9px;
   padding:9px 11px;border-radius:7px;cursor:pointer;
   background:#0d1117;border:1px solid #1e2531;
-  transition:border-color .12s,background .12s;
 }
 .algo-card:hover{border-color:#334054;background:#10151e;}
 .algo-card.active{border-color:#3b82f6;background:#0d1a2e;}
@@ -886,7 +958,6 @@ button,input,select{font:inherit;color:inherit;}
   background:linear-gradient(180deg,#3b82f6 0%,#2d74e7 100%);
   color:#ffffff;font-size:12.5px;font-weight:600;cursor:pointer;
   display:inline-flex;align-items:center;justify-content:center;gap:7px;
-  box-shadow:0 0 18px rgba(59,130,246,0.2);
 }
 .btn-primary:hover{background:linear-gradient(180deg,#5294fb 0%,#3b82f6 100%);}
 .btn-primary:disabled{opacity:.55;cursor:not-allowed;}
@@ -898,6 +969,7 @@ button,input,select{font:inherit;color:inherit;}
 }
 .btn-ghost:hover{border-color:#445066;color:#fff;background:#141a24;}
 .btn-ghost.active{border-color:#3b82f6;color:#93c5fd;background:#0d1a2e;}
+.btn-ghost:disabled{opacity:.5;cursor:not-allowed;}
 
 .card{background:#0d1118;border:1px solid #1e2531;border-radius:8px;padding:12px;}
 .cost-big{font-family:var(--mono);font-size:28px;font-weight:700;color:var(--emerald);line-height:1;}
@@ -906,17 +978,15 @@ button,input,select{font:inherit;color:inherit;}
   font-family:var(--mono);font-size:10.5px;padding:2px 7px;border-radius:4px;
   color:#34d399;background:#07231a;border:1px solid #065f46;
 }
-.chip.blue{color:#93c5fd;background:#0c1e3a;border-color:#1d4ed8;}
 .chip.gray{color:#cbd5e1;background:#131822;border-color:#2b3545;}
 .chip.red{color:#f87171;background:#240d0d;border-color:#7f1d1d;}
-.chip.amber{color:#fbbf24;background:#1f1606;border-color:#78440a;}
 .chip-arrow{color:#4b5563;font-family:var(--mono);font-size:10.5px;}
 
 .toggle-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;}
 .switch{position:relative;width:34px;height:19px;flex:0 0 34px;cursor:pointer;margin-top:1px;}
 .switch input{opacity:0;width:0;height:0;}
-.slider{position:absolute;inset:0;background:#1b222e;border:1px solid #303a4c;border-radius:999px;transition:.16s;}
-.slider::before{content:'';position:absolute;width:13px;height:13px;left:2px;top:2px;background:#e2e8f0;border-radius:50%;transition:.16s;}
+.slider{position:absolute;inset:0;background:#1b222e;border:1px solid #303a4c;border-radius:999px;transition:.14s;}
+.slider::before{content:'';position:absolute;width:13px;height:13px;left:2px;top:2px;background:#e2e8f0;border-radius:50%;transition:.14s;}
 .switch input:checked + .slider{background:#3b82f6;border-color:#60a5fa;}
 .switch input:checked + .slider::before{transform:translateX(15px);}
 
@@ -926,8 +996,7 @@ button,input,select{font:inherit;color:inherit;}
 .tbl td{padding:7px 4px;border-bottom:1px solid #131821;color:#e6edf3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:118px;}
 .tbl tr:last-child td{border-bottom:none;}
 .c-blue{color:#60a5fa;}.c-green{color:#34d399;}.c-amber{color:#fbbf24;}
-.c-red{color:#f87171;}.c-muted{color:#667085;}.c-cyan{color:#22d3ee;}
-.c-white{color:#f3f6fa;font-weight:600;}
+.c-red{color:#f87171;}.c-muted{color:#667085;}.c-white{color:#f3f6fa;font-weight:600;}
 
 .log-box{
   background:#070a0f;border:1px solid #1e2531;border-radius:7px;
@@ -953,11 +1022,16 @@ button,input,select{font:inherit;color:inherit;}
   height:27px;padding:0 8px;border-radius:6px;
   font-size:11px;font-weight:500;cursor:pointer;
   background:transparent;border:1px solid transparent;color:#cbd5e1;
-  transition:all .12s;
 }
 .bpill:hover{background:#121721;}
 .bpill.active{background:#121721;border-color:#444d5c;color:#fff;}
 .bpill .bdot{width:7px;height:7px;border-radius:50%;flex-shrink:0;}
+
+.bench-placeholder{
+  height:170px;border:1px dashed #242d3b;border-radius:8px;background:#090c11;
+  display:flex;align-items:center;justify-content:center;color:#848d9a;
+  font-family:var(--mono);font-size:11.5px;text-align:center;padding:12px;
+}
 
 .err-banner{
   background:#220c0c;border:1px solid #7f1d1d;color:#fca5a5;
@@ -968,7 +1042,7 @@ button,input,select{font:inherit;color:inherit;}
   position:fixed;top:58px;right:16px;z-index:200;
   background:#220c0c;border:1px solid #991b1b;color:#fecaca;
   padding:9px 14px;border-radius:8px;font-family:var(--mono);font-size:11.5px;
-  box-shadow:0 12px 32px rgba(0,0,0,0.6);max-width:420px;display:none;
+  max-width:420px;display:none;
 }
 .toast.ok{background:#07231a;border-color:#059669;color:#a7f3d0;}
 
@@ -978,22 +1052,23 @@ button,input,select{font:inherit;color:inherit;}
   position:relative;flex:1;min-height:220px;overflow:hidden;
   background-color:#05070a;
   background-image:
-    linear-gradient(to right, rgba(255,255,255,0.032) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255,255,255,0.032) 1px, transparent 1px);
+    linear-gradient(to right, rgba(255,255,255,0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255,255,255,0.03) 1px, transparent 1px);
   background-size:28px 28px;
 }
-#netSvg{width:100%;height:100%;display:block;cursor:grab;}
+#netSvg{width:100%;height:100%;display:block;cursor:grab;user-select:none;-webkit-user-select:none;}
 #netSvg.panning{cursor:grabbing;}
 .node-g{cursor:pointer;}
 
 .canvas-pill{
   position:absolute;top:14px;left:14px;z-index:10;
   display:inline-flex;align-items:center;gap:9px;
-  background:rgba(10,14,19,0.88);backdrop-filter:blur(6px);
+  background:rgba(10,14,19,0.95);
   border:1px solid #25303d;border-radius:8px;padding:7px 13px;
   font-family:var(--mono);font-size:12px;color:#cbd5e1;
+  pointer-events:none;
 }
-.canvas-pill .cdot{width:7px;height:7px;border-radius:50%;background:#10b981;box-shadow:0 0 8px #10b981;}
+.canvas-pill .cdot{width:7px;height:7px;border-radius:50%;background:#10b981;}
 .canvas-pill .cpath{color:#e6edf3;font-weight:600;}
 .canvas-pill .csep{color:#4b5563;}
 .canvas-pill .calgo{color:#9ca3af;}
@@ -1001,9 +1076,9 @@ button,input,select{font:inherit;color:inherit;}
 
 .legend{
   position:absolute;bottom:16px;left:14px;z-index:10;
-  background:rgba(9,12,17,0.92);backdrop-filter:blur(6px);
+  background:rgba(9,12,17,0.95);
   border:1px solid #1e2531;border-radius:9px;padding:12px 15px;
-  min-width:152px;box-shadow:0 10px 30px rgba(0,0,0,0.45);
+  min-width:152px;
 }
 .lg-title{font-size:12px;font-weight:600;color:#e6edf3;margin-bottom:9px;}
 .lg-item{display:flex;align-items:center;gap:9px;font-size:11.5px;color:#98a2b3;margin:6px 0;}
@@ -1018,26 +1093,22 @@ button,input,select{font:inherit;color:inherit;}
 .zoom-label{font-family:var(--mono);font-size:11px;color:#8b949e;}
 .zoom-bar{
   display:flex;flex-direction:column;
-  background:rgba(10,13,18,0.92);border:1px solid #1f2734;border-radius:8px;overflow:hidden;
-  box-shadow:0 10px 26px rgba(0,0,0,0.45);
+  background:rgba(10,13,18,0.95);border:1px solid #1f2734;border-radius:8px;overflow:hidden;
 }
 .zbtn{
   width:34px;height:33px;background:transparent;border:none;border-bottom:1px solid #1a212d;
   color:#9ca3af;cursor:pointer;display:flex;align-items:center;justify-content:center;
-  font-size:15px;transition:background .12s,color .12s;
+  font-size:15px;
 }
 .zbtn:last-child{border-bottom:none;}
 .zbtn:hover{background:#151c27;color:#fff;}
 .zbtn.active{color:#60a5fa;background:#0e1e36;}
 
-@keyframes pulseFlow{to{stroke-dashoffset:-28;}}
-.flow-line{stroke-dasharray:7 7;animation:pulseFlow 1.2s linear infinite;}
-
 /* Bottom JSON inspector */
 .inspector{
-  flex:0 0 184px;background:#06080c;
+  flex:0 0 180px;background:#06080c;
   border-top:1px solid var(--border);
-  display:flex;flex-direction:column;min-height:36px;transition:flex-basis .15s ease;
+  display:flex;flex-direction:column;min-height:36px;
 }
 .inspector.collapsed{flex:0 0 36px;}
 .insp-hdr{
@@ -1098,7 +1169,7 @@ button,input,select{font:inherit;color:inherit;}
   <div class="workspace">
     <aside class="sidebar">
       <nav class="nav-tabs" id="navTabs">
-        <button class="nav-tab" data-tab="routing" type="button">
+        <button class="nav-tab active" data-tab="routing" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M8.5 16.5L15.5 7.5"/><path d="M6 15V8a2 2 0 0 1 2-2h7"/></svg>
           Routing
         </button>
@@ -1110,7 +1181,7 @@ button,input,select{font:inherit;color:inherit;}
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
           Topology
         </button>
-        <button class="nav-tab active" data-tab="bench" type="button">
+        <button class="nav-tab" data-tab="bench" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
           Bench
         </button>
@@ -1123,18 +1194,6 @@ button,input,select{font:inherit;color:inherit;}
         <div class="canvas-pill" id="canvasPill"></div>
         <svg id="netSvg" xmlns="http://www.w3.org/2000/svg">
           <defs>
-            <filter id="glowEm" x="-70%" y="-70%" width="240%" height="240%">
-              <feGaussianBlur stdDeviation="4.5" result="b"/>
-              <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-            </filter>
-            <filter id="glowCy" x="-60%" y="-60%" width="220%" height="220%">
-              <feGaussianBlur stdDeviation="3.2" result="b"/>
-              <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-            </filter>
-            <filter id="glowRd" x="-60%" y="-60%" width="220%" height="220%">
-              <feGaussianBlur stdDeviation="3.4" result="b"/>
-              <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-            </filter>
             <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M1 1.5L9 5L1 8.5z" fill="#6b7280"/></marker>
             <marker id="arrE" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M1 1.5L9 5L1 8.5z" fill="#10b981"/></marker>
             <marker id="arrC" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M1 1.5L9 5L1 8.5z" fill="#22d3ee"/></marker>
@@ -1148,7 +1207,7 @@ button,input,select{font:inherit;color:inherit;}
 
         <div class="legend">
           <div class="lg-title">Legend</div>
-          <div class="lg-item"><span class="lg-bar" style="background:#10b981;box-shadow:0 0 6px #10b981"></span>Shortest path</div>
+          <div class="lg-item"><span class="lg-bar" style="background:#10b981"></span>Shortest path</div>
           <div class="lg-item"><span class="lg-bar" style="background:#06b6d4"></span>MST backbone</div>
           <div class="lg-item"><span class="lg-bar" style="background:#ef4444"></span>Directed cycle</div>
           <div class="lg-item"><span class="lg-arr">→</span>Directed link</div>
@@ -1196,6 +1255,7 @@ button,input,select{font:inherit;color:inherit;}
 
 <script>
 const BOOT = __BOOTSTRAP_DATA__;
+const BENCH_META = BOOT.benchMeta || [];
 
 const DEMO_POS = {
   R1:  { x: -330, y: -10 },
@@ -1213,8 +1273,8 @@ const PART_COLORS = ['#22d3ee', '#f59e0b', '#a78bfa', '#f472b6', '#34d399', '#60
 const state = {
   topoKey: BOOT.defaultTopo,
   topos: { ...BOOT.topologies },
-  bench: BOOT.bench,
-  tab: 'bench',
+  bench: BOOT.bench || { source: 'test/bench.py · Bench', items: {} },
+  tab: 'routing',
   algo: 'dijkstra',
   src: '',
   dst: '',
@@ -1227,8 +1287,8 @@ const state = {
   showPath: true,
   showLabels: true,
   benchActive: 'merge_sort',
-  benchRunning: false,
-  // Packet simulation (100% driven by backend simulate_packets)
+  benchRunningKey: null,
+  benchRunAll: false,
   pktSrc: '',
   pktDst: '',
   pktMode: 'cheapest',
@@ -1239,7 +1299,6 @@ const state = {
   simTimer: null,
   simError: '',
   simRunning: false,
-  // Canvas
   nodePos: {},
   scale: 1, tx: 0, ty: 0,
   inspOpen: true,
@@ -1253,6 +1312,21 @@ const fmtNum = v => {
 };
 const pairKey = (a, b) => [a, b].sort().join('||');
 const getTopo = () => state.topos[state.topoKey];
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
+function errMsg(err) {
+  if (err && err.name === 'AbortError') return 'Request timed out waiting for Python backend.';
+  return `Local Python API error: ${(err && err.message) ? err.message : 'unreachable'}`;
+}
 
 let toastTimer = null;
 function showToast(msg, isOk = false) {
@@ -1297,7 +1371,6 @@ function hlJson(val, indent = 0) {
   return '<span class="jp">{</span>\n' + keys.map(k => `${pad}  <span class="jk">"${esc(k)}"</span><span class="jp">:</span> ${hlJson(val[k], indent + 1)}`).join('<span class="jp">,</span>\n') + `\n${pad}<span class="jp">}</span>`;
 }
 
-/* Visual-only BFS layout for topologies without hardcoded demo coordinates */
 function initPositions(topo) {
   state.nodePos = {};
   if (state.topoKey === 'demo_mesh.txt' && topo.devices.every(d => DEMO_POS[d.name])) {
@@ -1337,7 +1410,6 @@ function initPositions(topo) {
   }
 }
 
-/* Top bar */
 function renderTopBar() {
   const topo = getTopo();
   const sel = document.getElementById('topoSelect');
@@ -1361,14 +1433,13 @@ function renderTopBar() {
     pPill + lPill;
 }
 
-/* Compute route via real Python API (or precomputed Python bootstrap fallback) */
 async function computeRoute() {
   const topo = getTopo();
   const cacheKey = `${state.src}||${state.dst}||${state.algo}`;
   const urlPath = `/api/route?topo=${encodeURIComponent(state.topoKey)}&src=${encodeURIComponent(state.src)}&dst=${encodeURIComponent(state.dst)}&algo=${encodeURIComponent(state.algo)}`;
 
   try {
-    const resp = await fetch(`${BOOT.apiBase}${urlPath}`);
+    const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`);
     const data = await resp.json();
     if (!resp.ok) {
       showToast(data.error || 'Route error');
@@ -1376,14 +1447,15 @@ async function computeRoute() {
       return;
     }
     state.routeResult = data;
+    topo.routes[cacheKey] = data;
     setInspector('GET', urlPath, 200, data.ms, data);
-  } catch (_) {
+  } catch (err) {
     const cached = topo.routes ? topo.routes[cacheKey] : null;
     if (cached) {
       state.routeResult = cached;
       setInspector('GET', urlPath, 200, cached.ms, cached);
     } else {
-      showToast('Local Python API unreachable.');
+      showToast(errMsg(err));
       return;
     }
   }
@@ -1393,13 +1465,12 @@ async function computeRoute() {
   if (state.tab === 'routing') renderSidebar();
 }
 
-/* Fetch routing table via real Python API */
 async function loadRoutingTable(deviceName) {
   const topo = getTopo();
   const urlPath = `/api/routing-table?topo=${encodeURIComponent(state.topoKey)}&router=${encodeURIComponent(deviceName)}`;
   state.tableNotice = '';
   try {
-    const resp = await fetch(`${BOOT.apiBase}${urlPath}`);
+    const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`);
     const data = await resp.json();
     if (!resp.ok) {
       state.tableNotice = data.error || `${deviceName} is not a router`;
@@ -1410,18 +1481,17 @@ async function loadRoutingTable(deviceName) {
     topo.tables[deviceName] = data;
     state.tableRouter = deviceName;
     setInspector('GET', urlPath, 200, data.ms, data);
-  } catch (_) {
+  } catch (err) {
     if (topo.tables && topo.tables[deviceName]) {
       state.tableRouter = deviceName;
       setInspector('GET', urlPath, 200, topo.tables[deviceName].ms, topo.tables[deviceName]);
     } else {
-      state.tableNotice = `${deviceName} is not a router`;
+      state.tableNotice = errMsg(err);
     }
   }
   if (state.tab === 'routing') renderSidebar();
 }
 
-/* Simulate packets strictly via backend.service.simulation_service.simulate_packets */
 async function runPacketSimulation() {
   const requests = state.pktBatch.length > 0 ? state.pktBatch.map(r => [r.src, r.dst]) : [[state.pktSrc, state.pktDst]];
   const maxTtl = parseInt(state.pktMaxTtl, 10);
@@ -1437,7 +1507,7 @@ async function runPacketSimulation() {
 
   const urlPath = '/api/simulate';
   try {
-    const resp = await fetch(`${BOOT.apiBase}${urlPath}`, {
+    const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1446,7 +1516,7 @@ async function runPacketSimulation() {
         max_ttl: maxTtl,
         mode: state.pktMode,
       }),
-    });
+    }, 25000);
     const data = await resp.json();
     state.simRunning = false;
     if (!resp.ok) {
@@ -1466,52 +1536,67 @@ async function runPacketSimulation() {
     });
     renderSidebar();
     renderCanvas();
-  } catch (_) {
+  } catch (err) {
     state.simRunning = false;
-    state.simError = 'Local Python API unreachable — make sure app.py is running locally.';
+    state.simError = errMsg(err);
     renderSidebar();
   }
 }
 
-/* Re-run live benchmarks via test/bench.py */
-async function rerunBenchmarks() {
-  state.benchRunning = true;
+async function runSingleBench(key, rerun = false) {
+  if (state.benchRunningKey) return false;
+  state.benchRunningKey = key;
   renderSidebar();
-  const urlPath = '/api/bench?rerun=1';
+  const urlPath = `/api/bench?key=${encodeURIComponent(key)}&rerun=${rerun ? '1' : '0'}`;
   try {
-    const resp = await fetch(`${BOOT.apiBase}${urlPath}`);
+    const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`, {}, 60000);
     const data = await resp.json();
-    state.benchRunning = false;
+    state.benchRunningKey = null;
     if (!resp.ok) {
       showToast(data.error || 'Benchmark failed');
       setInspector('GET', urlPath, resp.status, 0, data);
-    } else {
-      state.bench = data;
-      setInspector('GET', urlPath, 200, data.elapsedMs || 0, {
-        source: data.source,
-        elapsedMs: data.elapsedMs,
-        meanRatios: Object.fromEntries(Object.values(data.items).map(x => [x.key, x.meanRatio])),
-      });
-      showToast('Benchmarks re-run via Python backend', true);
+      renderSidebar();
+      return false;
     }
-  } catch (_) {
-    state.benchRunning = false;
-    showToast('Local Python API unreachable.');
+    state.bench.source = data.source;
+    state.bench.items[key] = data.item;
+    setInspector('GET', urlPath, 200, data.item.elapsedMs || 0, {
+      source: data.source,
+      key: data.item.key,
+      meanRatio: data.item.meanRatio,
+      theoryMean: data.item.theoryMean,
+      rows: data.item.rows,
+    });
+    renderSidebar();
+    return true;
+  } catch (err) {
+    state.benchRunningKey = null;
+    showToast(errMsg(err));
+    renderSidebar();
+    return false;
   }
+}
+
+async function runAllBenchmarks() {
+  if (state.benchRunAll || state.benchRunningKey) return;
+  state.benchRunAll = true;
+  renderSidebar();
+  for (const m of BENCH_META) {
+    state.benchActive = m.key;
+    const ok = await runSingleBench(m.key, true);
+    if (!ok) break;
+  }
+  state.benchRunAll = false;
   renderSidebar();
 }
 
-/* Active queue counts derived from exact revealed backend simulation events */
 function getActiveQueuesFromSim() {
   const counts = {};
   const activeNodes = new Set();
   if (!state.simData || state.simCursor <= 0) return { counts, activeNodes };
   const revealed = state.simData.events.slice(0, state.simCursor);
   const latestByPid = {};
-  for (const ev of revealed) {
-    // [tick, pid, router, hop]
-    latestByPid[ev[1]] = ev;
-  }
+  for (const ev of revealed) latestByPid[ev[1]] = ev;
   for (const pid of Object.keys(latestByPid)) {
     const ev = latestByPid[pid];
     counts[ev[2]] = (counts[ev[2]] || 0) + 1;
@@ -1520,7 +1605,6 @@ function getActiveQueuesFromSim() {
   return { counts, activeNodes };
 }
 
-/* Sidebar rendering */
 function renderSidebar() {
   document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
   const body = document.getElementById('sideBody');
@@ -1586,6 +1670,7 @@ function renderSidebar() {
         ${routers.length ? `
           <div style="margin-top:8px"><label class="field-lbl">Router</label><select class="ctrl-select" id="tblRouterSel">${routers.map(n => `<option value="${esc(n)}" ${n === state.tableRouter ? 'selected' : ''}>${esc(n)} · ROUTER</option>`).join('')}</select></div>
           ${state.tableNotice ? `<div class="err-banner" style="margin-top:8px">${esc(state.tableNotice)}</div>` : ''}
+          ${tblData ? `
           <table class="tbl" style="margin-top:10px">
             <thead><tr><th>Dest</th><th>Next hop</th><th class="r">Cost</th></tr></thead>
             <tbody>
@@ -1594,7 +1679,7 @@ function renderSidebar() {
                 : `<tr><td class="c-muted">${esc(tr[0])}</td><td class="c-muted">—</td><td class="r c-muted">∞</td></tr>`
               ).join('')}
             </tbody>
-          </table>
+          </table>` : `<div class="small-note" style="margin-top:8px">Select a router or click it on the canvas to load its table.</div>`}
         ` : `<div class="small-note" style="margin-top:8px">No ROUTER devices in this topology.</div>`}
         <div class="small-note" style="margin-top:8px">Click any device on the canvas to query <code>routing_table()</code>.</div>
       </div>
@@ -1814,22 +1899,40 @@ function renderSidebar() {
   }
 
   else if (state.tab === 'bench') {
-    const items = state.bench.items;
-    const keys = Object.keys(items);
-    const cur = items[state.benchActive] || items[keys[0]];
-    const chartSvg = buildBenchSvg(cur);
+    const items = state.bench.items || {};
+    const activeMeta = BENCH_META.find(m => m.key === state.benchActive) || BENCH_META[0];
+    const cur = items[activeMeta.key] || null;
+    const isRunningThis = state.benchRunningKey === activeMeta.key;
 
-    const tblRows = cur.rows.map(r => {
-      const delta = (r.ratio !== null && r.theory !== null) ? (r.ratio - r.theory) : null;
-      const dStr = delta === null ? '—' : `${delta >= 0 ? '+' : ''}${delta.toFixed(2)}`;
-      const dCls = delta === null ? 'c-muted' : (Math.abs(delta) <= 0.25 ? 'c-green' : 'c-amber');
-      return `<tr>
-        <td class="c-muted">${r.n.toLocaleString()}</td>
-        <td class="r c-white">${r.ms.toFixed(2)}</td>
-        <td class="r ${r.ratio!==null?'c-white':'c-muted'}">${r.ratio!==null?r.ratio.toFixed(2):'—'}</td>
-        <td class="r ${dCls}">${dStr}</td>
-      </tr>`;
-    }).join('');
+    let chartHtml = '';
+    let tblHtml = '';
+    if (isRunningThis) {
+      chartHtml = `<div class="bench-placeholder">Running ${esc(activeMeta.label)} via Python Bench...</div>`;
+    } else if (cur) {
+      const tblRows = cur.rows.map(r => {
+        const delta = (r.ratio !== null && r.theory !== null) ? (r.ratio - r.theory) : null;
+        const dStr = delta === null ? '—' : `${delta >= 0 ? '+' : ''}${delta.toFixed(2)}`;
+        const dCls = delta === null ? 'c-muted' : (Math.abs(delta) <= 0.25 ? 'c-green' : 'c-amber');
+        return `<tr>
+          <td class="c-muted">${r.n.toLocaleString()}</td>
+          <td class="r c-white">${r.ms.toFixed(2)}</td>
+          <td class="r ${r.ratio!==null?'c-white':'c-muted'}">${r.ratio!==null?r.ratio.toFixed(2):'—'}</td>
+          <td class="r ${dCls}">${dStr}</td>
+        </tr>`;
+      }).join('');
+      chartHtml = `${buildBenchSvg(cur)}<div class="small-note" style="margin-top:8px">Solid: live Python measurement. Dashed: theoretical ratio for ${esc(cur.theoryLabel)}.</div>`;
+      tblHtml = `
+        <div class="divider"></div>
+        <div>
+          <div class="sec-hdr" style="margin-bottom:8px"><span>${esc(cur.label)}</span><span class="sec-sub">${esc(cur.subtitle)}</span></div>
+          <table class="tbl">
+            <thead><tr><th>N</th><th class="r">T(N) ms</th><th class="r">Ratio</th><th class="r">Δ theory</th></tr></thead>
+            <tbody>${tblRows}</tbody>
+          </table>
+        </div>`;
+    } else {
+      chartHtml = `<div class="bench-placeholder">Not run yet — click Run ${esc(activeMeta.short)} below.</div>`;
+    }
 
     body.innerHTML = `
       <div>
@@ -1838,29 +1941,25 @@ function renderSidebar() {
           <span class="sec-sub">${esc(state.bench.source)}</span>
         </div>
         <div class="bench-pills" style="margin:10px 0">
-          ${keys.map(k => `
-            <button class="bpill ${k===cur.key?'active':''}" data-b="${esc(k)}" type="button">
-              <span class="bdot" style="background:${items[k].color}"></span>${esc(items[k].label.split(' ')[0])}
+          ${BENCH_META.map(m => `
+            <button class="bpill ${m.key===activeMeta.key?'active':''}" data-b="${esc(m.key)}" type="button">
+              <span class="bdot" style="background:${m.color}"></span>${esc(m.short)}
             </button>
           `).join('')}
         </div>
-        ${chartSvg}
-        <div class="small-note" style="margin-top:8px">Solid: live Python measurement. Dashed: theoretical ratio for ${esc(cur.theoryLabel)}.</div>
+        ${chartHtml}
       </div>
 
-      <button class="btn-ghost" id="rerunBenchBtn" style="width:100%" type="button" ${state.benchRunning?'disabled':''}>
-        ${state.benchRunning ? 'Running Python benchmarks...' : '↻ Re-run Benchmarks'}
-      </button>
-
-      <div class="divider"></div>
-
-      <div>
-        <div class="sec-hdr" style="margin-bottom:8px"><span>${esc(cur.label)}</span><span class="sec-sub">${esc(cur.subtitle)}</span></div>
-        <table class="tbl">
-          <thead><tr><th>N</th><th class="r">T(N) ms</th><th class="r">Ratio</th><th class="r">Δ theory</th></tr></thead>
-          <tbody>${tblRows}</tbody>
-        </table>
+      <div class="row-2">
+        <button class="btn-ghost" id="runOneBenchBtn" type="button" ${state.benchRunningKey?'disabled':''}>
+          ${isRunningThis ? 'Running...' : (cur ? '↻ Re-run' : '▷ Run')} ${esc(activeMeta.short)}
+        </button>
+        <button class="btn-ghost" id="runAllBenchBtn" type="button" ${state.benchRunningKey||state.benchRunAll?'disabled':''}>
+          ${state.benchRunAll ? 'Running all...' : 'Run All (6)'}
+        </button>
       </div>
+
+      ${tblHtml}
 
       <div class="divider"></div>
 
@@ -1869,12 +1968,14 @@ function renderSidebar() {
         <table class="tbl">
           <thead><tr><th>Structure / Algo</th><th>Theory</th><th class="r">Mean ratio</th></tr></thead>
           <tbody>
-            ${keys.map(k => {
-              const it = items[k];
+            ${BENCH_META.map(m => {
+              const it = items[m.key];
               return `<tr>
-                <td class="c-white">${esc(it.label.split(' ')[0])}</td>
-                <td class="c-muted">${esc(it.theoryLabel.split(' ')[0])}</td>
-                <td class="r"><b class="c-white">${it.meanRatio !== null ? it.meanRatio.toFixed(2) : '—'}</b> <span class="c-muted">/ ${it.theoryMean !== null ? it.theoryMean.toFixed(2) : '—'}</span></td>
+                <td class="c-white">${esc(m.short)}</td>
+                <td class="c-muted">${esc(m.theoryShort)}</td>
+                <td class="r">${it
+                  ? `<b class="c-white">${it.meanRatio !== null ? it.meanRatio.toFixed(2) : '—'}</b> <span class="c-muted">/ ${it.theoryMean !== null ? it.theoryMean.toFixed(2) : '—'}</span>`
+                  : `<span class="c-muted">pending</span>`}</td>
               </tr>`;
             }).join('')}
           </tbody>
@@ -1883,9 +1984,16 @@ function renderSidebar() {
     `;
 
     body.querySelectorAll('.bpill').forEach(btn => {
-      btn.onclick = () => { state.benchActive = btn.dataset.b; renderSidebar(); };
+      btn.onclick = () => {
+        state.benchActive = btn.dataset.b;
+        renderSidebar();
+        if (!state.bench.items[state.benchActive] && !state.benchRunningKey) {
+          runSingleBench(state.benchActive, false);
+        }
+      };
     });
-    document.getElementById('rerunBenchBtn').onclick = rerunBenchmarks;
+    document.getElementById('runOneBenchBtn').onclick = () => runSingleBench(activeMeta.key, true);
+    document.getElementById('runAllBenchBtn').onclick = runAllBenchmarks;
   }
 }
 
@@ -1934,11 +2042,21 @@ function buildBenchSvg(series) {
   </svg>`;
 }
 
-/* SVG Canvas */
+/* Lightweight SVG Canvas (no feGaussianBlur shaders, no idle animation) */
 const svg = document.getElementById('netSvg');
 const viewport = document.getElementById('viewport');
 const edgeLayer = document.getElementById('edgeLayer');
 const nodeLayer = document.getElementById('nodeLayer');
+
+let rafPending = false;
+function scheduleCanvasRender() {
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(() => {
+    rafPending = false;
+    renderCanvas();
+  });
+}
 
 function el(tag, attrs = {}) {
   const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -1998,9 +2116,9 @@ function renderCanvas() {
     const metricLbl = r.algorithm === 'dijkstra' ? `cost ${fmtNum(r.total_cost)}` : `${r.hops} hops`;
     pill.innerHTML = `<span class="cdot"></span><span class="cpath">${esc(path.join(' → '))}</span><span class="csep">·</span><span class="calgo">${algoLbl}</span><span class="csep">·</span><span class="ccost">${metricLbl}</span>`;
   } else if (!state.showPath && r && r.path && r.path.length) {
-    pill.innerHTML = `<span class="cdot" style="background:#64748b;box-shadow:none"></span><span>${esc(topo.label)}</span><span class="csep">·</span><span class="calgo">path hidden</span>`;
+    pill.innerHTML = `<span class="cdot" style="background:#64748b"></span><span>${esc(topo.label)}</span><span class="csep">·</span><span class="calgo">path hidden</span>`;
   } else {
-    pill.innerHTML = `<span class="cdot" style="background:#64748b;box-shadow:none"></span><span>${esc(topo.label)}</span><span class="csep">·</span><span class="calgo">no route</span>`;
+    pill.innerHTML = `<span class="cdot" style="background:#64748b"></span><span>${esc(topo.label)}</span><span class="csep">·</span><span class="calgo">no route</span>`;
   }
 
   edgeLayer.innerHTML = '';
@@ -2012,24 +2130,26 @@ function renderCanvas() {
     const isMst = state.showMst && mstSet.has(pairKey(l.source, l.target));
     const isCyc = state.showDirCycles && l.directed && cycEdges.has(`${l.source}->${l.target}`);
 
-    let stroke = '#3c4352', sw = 1.4, mk = l.directed ? 'url(#arrG)' : '', flt = '';
+    let stroke = '#3c4352', sw = 1.4, mk = l.directed ? 'url(#arrG)' : '', halo = '';
     let pillBg = '#0d1117', pillBd = '#252c38', pillTx = '#a3aab7';
 
-    if (isMst) { stroke = '#06b6d4'; sw = 2.6; flt = 'url(#glowCy)'; if (l.directed) mk = 'url(#arrC)'; pillBg = '#062028'; pillBd = '#0891b2'; pillTx = '#22d3ee'; }
-    if (isCyc) { stroke = '#ef4444'; sw = 2.6; flt = 'url(#glowRd)'; if (l.directed) mk = 'url(#arrR)'; pillBg = '#240c0c'; pillBd = '#991b1b'; pillTx = '#f87171'; }
-    if (isPath) { stroke = '#10b981'; sw = 3.0; flt = 'url(#glowEm)'; if (l.directed) mk = 'url(#arrE)'; pillBg = '#062118'; pillBd = '#059669'; pillTx = '#34d399'; }
+    if (isMst) { stroke = '#06b6d4'; sw = 2.6; halo = 'rgba(6,182,212,0.22)'; if (l.directed) mk = 'url(#arrC)'; pillBg = '#062028'; pillBd = '#0891b2'; pillTx = '#22d3ee'; }
+    if (isCyc) { stroke = '#ef4444'; sw = 2.6; halo = 'rgba(239,68,68,0.22)'; if (l.directed) mk = 'url(#arrR)'; pillBg = '#240c0c'; pillBd = '#991b1b'; pillTx = '#f87171'; }
+    if (isPath) { stroke = '#10b981'; sw = 3.0; halo = 'rgba(16,185,129,0.26)'; if (l.directed) mk = 'url(#arrE)'; pillBg = '#062118'; pillBd = '#059669'; pillTx = '#34d399'; }
 
     const p1 = clipPt(uPos.x, uPos.y, vPos.x, vPos.y, 27);
     const p2 = clipPt(vPos.x, vPos.y, uPos.x, uPos.y, l.directed ? 33 : 27);
     const dStr = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} L ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
 
+    if (halo) {
+      edgeLayer.appendChild(el('path', { d: dStr, fill: 'none', stroke: halo, 'stroke-width': sw + 6, 'stroke-linecap': 'round' }));
+    }
     const line = el('path', { d: dStr, fill: 'none', stroke, 'stroke-width': sw, 'stroke-linecap': 'round' });
     if (mk) line.setAttribute('marker-end', mk);
-    if (flt) line.setAttribute('filter', flt);
     edgeLayer.appendChild(line);
 
     if (isPath) {
-      edgeLayer.appendChild(el('path', { d: dStr, fill: 'none', stroke: '#6ee7b7', 'stroke-width': 1.2, 'stroke-opacity': 0.85, class: 'flow-line' }));
+      edgeLayer.appendChild(el('path', { d: dStr, fill: 'none', stroke: '#6ee7b7', 'stroke-width': 1.2, 'stroke-dasharray': '6 6', 'stroke-opacity': 0.85 }));
     }
 
     if (state.showLabels) {
@@ -2053,27 +2173,25 @@ function renderCanvas() {
     const pCol = state.showParts ? partCol[d.name] : null;
     const isSim = simActiveNodes.has(d.name);
 
-    let stroke = pCol || '#3d4554', fill = '#0b0e14', ic = pCol || '#9ca3af', sw = pCol ? 2.1 : 1.4, flt = '';
-    if (isCyc) { stroke = '#ef4444'; fill = '#220b0b'; ic = '#f87171'; sw = 2.2; flt = 'url(#glowRd)'; }
-    if (isPath) { stroke = '#10b981'; fill = '#061f18'; ic = '#34d399'; sw = 2.4; flt = 'url(#glowEm)'; }
+    let stroke = pCol || '#3d4554', fill = '#0b0e14', ic = pCol || '#9ca3af', sw = pCol ? 2.1 : 1.4;
+    if (isCyc) { stroke = '#ef4444'; fill = '#220b0b'; ic = '#f87171'; sw = 2.2; }
+    if (isPath) { stroke = '#10b981'; fill = '#061f18'; ic = '#34d399'; sw = 2.4; }
 
     const grp = el('g', { class: 'node-g', transform: `translate(${pos.x.toFixed(1)},${pos.y.toFixed(1)})` });
 
     if (isSource || isSim) {
-      grp.appendChild(el('circle', { r: 34, fill: 'none', stroke: '#3b82f6', 'stroke-width': 1.9, 'stroke-opacity': 0.95 }));
+      grp.appendChild(el('circle', { r: 34, fill: 'none', stroke: '#3b82f6', 'stroke-width': 2.0, 'stroke-opacity': 0.95 }));
     } else if (isPath) {
-      grp.appendChild(el('circle', { r: 32, fill: 'none', stroke: '#10b981', 'stroke-width': 1.0, 'stroke-opacity': 0.25 }));
+      grp.appendChild(el('circle', { r: 31, fill: 'none', stroke: '#10b981', 'stroke-width': 3.5, 'stroke-opacity': 0.2 }));
+    } else if (isCyc) {
+      grp.appendChild(el('circle', { r: 31, fill: 'none', stroke: '#ef4444', 'stroke-width': 3.0, 'stroke-opacity': 0.22 }));
     }
 
     if (d.type === 'SWITCH') {
-      const box = el('rect', { x: -24, y: -24, width: 48, height: 48, rx: 10, fill, stroke, 'stroke-width': sw });
-      if (flt) box.setAttribute('filter', flt);
-      grp.appendChild(box);
+      grp.appendChild(el('rect', { x: -24, y: -24, width: 48, height: 48, rx: 10, fill, stroke, 'stroke-width': sw }));
       grp.insertAdjacentHTML('beforeend', switchSvgIcon(ic));
     } else {
-      const cir = el('circle', { r: 25, fill, stroke, 'stroke-width': sw });
-      if (flt) cir.setAttribute('filter', flt);
-      grp.appendChild(cir);
+      grp.appendChild(el('circle', { r: 25, fill, stroke, 'stroke-width': sw }));
       grp.insertAdjacentHTML('beforeend', routerSvgIcon(ic));
     }
 
@@ -2092,22 +2210,25 @@ function renderCanvas() {
     const typeTx = el('text', { y: 55, fill: '#6b7280', 'font-size': 9.2, 'font-family': 'JetBrains Mono,monospace', 'text-anchor': 'middle' });
     typeTx.textContent = d.type; grp.appendChild(typeTx);
 
-    let moved = false;
     grp.addEventListener('pointerdown', ev => {
+      if (ev.button !== 0) return;
       ev.stopPropagation();
-      moved = false;
-      const startPt = toWorld(ev.clientX, ev.clientY);
+      const downX = ev.clientX, downY = ev.clientY;
+      const startPt = toWorld(downX, downY);
       const offX = startPt.x - pos.x, offY = startPt.y - pos.y;
+      let dragging = false;
+
       const onMove = mv => {
-        moved = true;
+        if (!dragging && Math.hypot(mv.clientX - downX, mv.clientY - downY) < 5) return;
+        dragging = true;
         const p = toWorld(mv.clientX, mv.clientY);
         state.nodePos[d.name] = { x: p.x - offX, y: p.y - offY };
-        renderCanvas();
+        scheduleCanvasRender();
       };
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
-        if (!moved) loadRoutingTable(d.name);
+        if (!dragging) loadRoutingTable(d.name);
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
@@ -2144,6 +2265,7 @@ function fitView() {
 
 let panning = false, panX = 0, panY = 0;
 svg.addEventListener('pointerdown', ev => {
+  if (ev.button !== 0) return;
   panning = true; panX = ev.clientX - state.tx; panY = ev.clientY - state.ty;
   svg.classList.add('panning');
 });
@@ -2190,7 +2312,7 @@ document.getElementById('inspHdr').onclick = () => {
   state.inspOpen = !state.inspOpen;
   document.getElementById('inspector').classList.toggle('collapsed', !state.inspOpen);
   document.getElementById('inspChev').textContent = state.inspOpen ? '⌄' : '⌃';
-  setTimeout(fitView, 160);
+  setTimeout(fitView, 120);
 };
 
 function activateTopology(key) {
@@ -2200,8 +2322,8 @@ function activateTopology(key) {
   const names = topo.devices.map(d => d.name);
   const routers = topo.devices.filter(d => d.type === 'ROUTER').map(d => d.name);
 
-  state.src = names.includes('R1') ? 'R1' : names[0];
-  state.dst = names.includes('R5') ? 'R5' : (names[Math.min(names.length - 1, 2)] || names[0]);
+  state.src = names.includes('R1') ? 'R1' : (names[0] || '');
+  state.dst = names.includes('R5') ? 'R5' : (names[Math.min(names.length - 1, 2)] || state.src);
   state.pktSrc = state.src;
   state.pktDst = names[names.length - 1] || state.src;
   state.pktBatch = [];
@@ -2211,6 +2333,8 @@ function activateTopology(key) {
   state.tableRouter = routers[0] || '';
   state.tableNotice = '';
   state.algo = 'dijkstra';
+  state.showPath = true;
+  document.getElementById('zPath').classList.add('active');
   state.routeResult = topo.routes ? topo.routes[`${state.src}||${state.dst}||dijkstra`] : null;
 
   initPositions(topo);
@@ -2227,12 +2351,11 @@ function activateTopology(key) {
       state.routeResult.ms,
       state.routeResult,
     );
-  } else {
+  } else if (state.src && state.dst) {
     computeRoute();
   }
 }
 
-/* Upload .txt directly through backend.service.network_service.load_network */
 document.getElementById('uploadBtn').onclick = () => document.getElementById('fileInput').click();
 document.getElementById('fileInput').onchange = ev => {
   const file = ev.target.files[0];
@@ -2242,11 +2365,11 @@ document.getElementById('fileInput').onchange = ev => {
     const text = String(reader.result || '');
     const urlPath = '/api/upload';
     try {
-      const resp = await fetch(`${BOOT.apiBase}${urlPath}`, {
+      const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filename: file.name, text }),
-      });
+      }, 25000);
       const data = await resp.json();
       if (!resp.ok) {
         showToast(data.error || 'Invalid network file');
@@ -2261,8 +2384,8 @@ document.getElementById('fileInput').onchange = ev => {
         links: data.topology.links.length,
       });
       showToast(`Loaded ${file.name} via load_network()`, true);
-    } catch (_) {
-      showToast('Local Python API unreachable.');
+    } catch (err) {
+      showToast(errMsg(err));
     }
     ev.target.value = '';
   };
@@ -2271,7 +2394,13 @@ document.getElementById('fileInput').onchange = ev => {
 
 document.getElementById('topoSelect').onchange = e => activateTopology(e.target.value);
 document.querySelectorAll('.nav-tab').forEach(btn => {
-  btn.onclick = () => { state.tab = btn.dataset.tab; renderSidebar(); };
+  btn.onclick = () => {
+    state.tab = btn.dataset.tab;
+    renderSidebar();
+    if (state.tab === 'bench' && !state.bench.items[state.benchActive] && !state.benchRunningKey) {
+      runSingleBench(state.benchActive, false);
+    }
+  };
 });
 window.addEventListener('resize', fitView);
 
