@@ -1,11 +1,14 @@
-"""NetSim // ELE331 - Computer Network Routing Simulator (Fast UI Build).
+"""NetSim // ELE331 - Computer Network Routing Simulator.
 
-Run from repository root:
+Works identically on both Streamlit Community Cloud and locally:
+uses a bidirectional Streamlit Component bridge (no localhost HTTP server,
+no Mixed Content, no `Failed to fetch`).
+
+Run locally from repository root:
     py -m streamlit run app.py
 """
 import glob
 import importlib.util
-import json
 import math
 import os
 import random
@@ -13,8 +16,6 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -44,7 +45,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Full-viewport iframe sitting cleanly above any Streamlit chrome
+# Full-viewport iframe sitting cleanly above Streamlit chrome
 st.markdown(
     """
     <style>
@@ -67,7 +68,8 @@ st.markdown(
       margin: 0 !important;
       max-width: 100vw !important;
     }
-    iframe {
+    div[data-testid="stCustomComponentV1"] iframe,
+    section.main iframe {
       position: fixed !important;
       inset: 0 !important;
       width: 100vw !important;
@@ -333,10 +335,15 @@ def _serialize_topology(key, text, is_sample=False):
             for src, dst, cost, directed in state.links_info()
         ]
 
-        # Only precompute the FIRST router's routing table (others load on demand)
-        tables = {}
+        names = [d["name"] for d in devices]
         routers = [d["name"] for d in devices if d["type"] == "ROUTER"]
-        if routers:
+
+        # Precompute sorted routing tables for all routers (instant canvas click)
+        tables = {}
+        if len(routers) <= 25:
+            for rname in routers:
+                tables[rname] = _compute_sorted_routing_table_unlocked(state, rname)
+        elif routers:
             tables[routers[0]] = _compute_sorted_routing_table_unlocked(state, routers[0])
 
         # Topology services directly from backend.service.topology_service
@@ -345,20 +352,63 @@ def _serialize_topology(key, text, is_sample=False):
         fl_found, fl_nodes = find_loops()
         dir_has_cycle, dir_cycle_nodes, dir_cycle_edges = _directed_cycle_overlay_edges(state)
 
-        # Only precompute the single default route so startup is instant
+        # Efficiently precompute routes: run Dijkstra ONCE per source (not V^2)
         routes = {}
-        names = [d["name"] for d in devices]
         if names:
             def_src = "R1" if "R1" in names else names[0]
             def_dst = "R5" if "R5" in names else names[min(len(names) - 1, 2)]
-            routes[f"{def_src}||{def_dst}||dijkstra"] = _compute_route_unlocked(
-                state, def_src, def_dst, "dijkstra"
-            )
+            if len(names) <= 25:
+                for s in names:
+                    u = state.to_id(s)
+                    t0 = time.perf_counter()
+                    dist, parent = dijkstra(state.directed, u)
+                    d_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+                    for t in names:
+                        v = state.to_id(t)
+                        path_names = _reconstruct_path(state, parent, u, v, dist[v])
+                        reachable = dist[v] != float("inf")
+                        cost = None if not reachable else dist[v]
+                        hops = (len(path_names) - 1) if path_names else None
+                        routes[f"{s}||{t}||dijkstra"] = {
+                            "algorithm": "dijkstra",
+                            "source": s,
+                            "destination": t,
+                            "reachable": bool(reachable),
+                            "path": path_names,
+                            "total_cost": _clean_cost(cost),
+                            "hops": hops,
+                            "ms": d_ms,
+                        }
+            else:
+                routes[f"{def_src}||{def_dst}||dijkstra"] = _compute_route_unlocked(
+                    state, def_src, def_dst, "dijkstra"
+                )
+
+            if len(names) <= 15:
+                for s in names:
+                    for t in names:
+                        t0 = time.perf_counter()
+                        path_names, hops = fewest_hops(s, t)
+                        b_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+                        cost = _path_cost(state, path_names) if hops is not None else None
+                        routes[f"{s}||{t}||bfs"] = {
+                            "algorithm": "bfs_fewest_hops",
+                            "source": s,
+                            "destination": t,
+                            "reachable": hops is not None,
+                            "path": path_names,
+                            "total_cost": _clean_cost(cost),
+                            "hops": hops,
+                            "ms": b_ms,
+                        }
+            else:
+                routes[f"{def_src}||{def_dst}||bfs"] = _compute_route_unlocked(
+                    state, def_src, def_dst, "bfs"
+                )
 
         return {
             "label": key,
             "isSample": is_sample,
-            "text": text,
             "devices": devices,
             "links": links,
             "tables": tables,
@@ -384,7 +434,7 @@ def _serialize_topology(key, text, is_sample=False):
 
 
 # --------------------------------------------------------------------------
-# Lazy per-item Benchmarks using the project's own test/bench.py `Bench`
+# Benchmarks using the project's own test/bench.py `Bench` class
 # --------------------------------------------------------------------------
 def _gen_bench_graph(count, converter=None, min_value=None, max_value=None):
     rng = random.Random(42 + count)
@@ -625,183 +675,23 @@ def _discover_topologies_cached(file_sig):
         raw_items.append(("demo_mesh.txt", SAMPLE_MESH, True))
 
     topos = {}
+    texts = {}
     errors = {}
     for name, txt, is_sample in raw_items:
         try:
             topos[name] = _serialize_topology(name, txt, is_sample=is_sample)
+            texts[name] = txt
         except ServiceError as exc:
             errors[name] = str(exc)
 
     if not topos:
         topos["demo_mesh.txt"] = _serialize_topology("demo_mesh.txt", SAMPLE_MESH, is_sample=True)
-    return topos, errors
+        texts["demo_mesh.txt"] = SAMPLE_MESH
+    return topos, texts, errors
 
 
 # --------------------------------------------------------------------------
-# Localhost JSON API server
-# --------------------------------------------------------------------------
-@st.cache_resource
-def _start_local_api():
-    store = {
-        "topos": {},
-        "texts": {},
-        "bench": {
-            "source": "test/bench.py · Bench" if BENCH_CLS is not None else "time.perf_counter",
-            "items": {},
-        },
-    }
-
-    class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            return
-
-        def _send_json(self, status, payload):
-            try:
-                raw = json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                self.send_header("Access-Control-Allow-Private-Network", "true")
-                self.end_headers()
-                self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-
-        def do_OPTIONS(self):
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.end_headers()
-
-        def _read_body_json(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-            return json.loads(raw)
-
-        def do_GET(self):
-            parsed = urlparse(self.path)
-            qs = parse_qs(parsed.query)
-            try:
-                if parsed.path == "/api/route":
-                    topo = qs.get("topo", [""])[0]
-                    src = qs.get("src", [""])[0]
-                    dst = qs.get("dst", [""])[0]
-                    algo = qs.get("algo", ["dijkstra"])[0]
-                    if topo not in store["texts"]:
-                        return self._send_json(404, {"error": f"Unknown topology: {topo}"})
-                    with _LOCK:
-                        state = _ensure_loaded_unlocked(topo, store["texts"][topo])
-                        res = _compute_route_unlocked(state, src, dst, algo)
-                    return self._send_json(200, res)
-
-                if parsed.path == "/api/routing-table":
-                    topo = qs.get("topo", [""])[0]
-                    router = qs.get("router", [""])[0]
-                    if topo not in store["texts"]:
-                        return self._send_json(404, {"error": f"Unknown topology: {topo}"})
-                    with _LOCK:
-                        state = _ensure_loaded_unlocked(topo, store["texts"][topo])
-                        res = _compute_sorted_routing_table_unlocked(state, router)
-                    return self._send_json(200, res)
-
-                if parsed.path == "/api/bench":
-                    key = qs.get("key", ["merge_sort"])[0]
-                    rerun = qs.get("rerun", ["0"])[0] == "1"
-                    if key not in BENCH_SPECS:
-                        return self._send_json(404, {"error": f"Unknown benchmark: {key}"})
-                    if rerun or key not in store["bench"]["items"]:
-                        item = _run_one_bench(key)
-                        store["bench"]["items"][key] = item
-                    else:
-                        item = store["bench"]["items"][key]
-                    return self._send_json(200, {"source": store["bench"]["source"], "item": item})
-
-                return self._send_json(404, {"error": "Endpoint not found"})
-            except ServiceError as exc:
-                return self._send_json(400, {"error": str(exc)})
-            except Exception as exc:
-                return self._send_json(500, {"error": str(exc)})
-
-        def do_POST(self):
-            parsed = urlparse(self.path)
-            try:
-                body = self._read_body_json()
-                if parsed.path == "/api/upload":
-                    filename = str(body.get("filename", "uploaded.txt")).strip() or "uploaded.txt"
-                    text = str(body.get("text", ""))
-                    t0 = time.perf_counter()
-                    topo_obj = _serialize_topology(filename, text, is_sample=False)
-                    elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-                    store["topos"][filename] = topo_obj
-                    store["texts"][filename] = text
-                    return self._send_json(200, {"topology": topo_obj, "ms": elapsed})
-
-                if parsed.path == "/api/simulate":
-                    topo = str(body.get("topo", ""))
-                    requests_list = body.get("requests", [])
-                    max_ttl = body.get("max_ttl", 5)
-                    mode = str(body.get("mode", "cheapest"))
-                    if topo not in store["texts"]:
-                        return self._send_json(404, {"error": f"Unknown topology: {topo}"})
-                    if isinstance(max_ttl, bool) or not isinstance(max_ttl, int):
-                        try:
-                            max_ttl = int(max_ttl)
-                        except (TypeError, ValueError):
-                            return self._send_json(400, {"error": "max_ttl must be a non-negative integer"})
-                    t0 = time.perf_counter()
-                    with _LOCK:
-                        _ensure_loaded_unlocked(topo, store["texts"][topo])
-                        events, delivered, dropped = simulate_packets(requests_list, max_ttl, mode=mode)
-                        elapsed = round((time.perf_counter() - t0) * 1000.0, 4)
-                    return self._send_json(
-                        200,
-                        {
-                            "mode": mode,
-                            "max_ttl": max_ttl,
-                            "requests": requests_list,
-                            "events": events,
-                            "delivered": delivered,
-                            "dropped": dropped,
-                            "ms": elapsed,
-                        },
-                    )
-
-                return self._send_json(404, {"error": "Endpoint not found"})
-            except ServiceError as exc:
-                return self._send_json(400, {"error": str(exc)})
-            except Exception as exc:
-                return self._send_json(500, {"error": str(exc)})
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return {"port": port, "store": store}
-
-
-API_INFO = _start_local_api()
-TOPOLOGIES, LOAD_ERRORS = _discover_topologies_cached(_data_files_signature())
-for _k, _v in TOPOLOGIES.items():
-    if _k not in API_INFO["store"]["topos"]:
-        API_INFO["store"]["topos"][_k] = _v
-        API_INFO["store"]["texts"][_k] = _v["text"]
-
-BOOTSTRAP = {
-    "apiBase": f"http://127.0.0.1:{API_INFO['port']}",
-    "defaultTopo": next(iter(TOPOLOGIES.keys())),
-    "topologies": TOPOLOGIES,
-    "loadErrors": LOAD_ERRORS,
-    "benchMeta": BENCH_META,
-    "bench": API_INFO["store"]["bench"],
-}
-
-# --------------------------------------------------------------------------
-# Lightweight Full-Viewport HTML/CSS/JS Application (zero heavy GPU blur)
+# Bidirectional Streamlit Component HTML/CSS/JS (Zero localhost fetches!)
 # --------------------------------------------------------------------------
 APP_HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -1254,8 +1144,20 @@ button,input,select{font:inherit;color:inherit;}
 <div class="toast" id="toast"></div>
 
 <script>
-const BOOT = __BOOTSTRAP_DATA__;
-const BENCH_META = BOOT.benchMeta || [];
+// --------------------------------------------------------------------------
+// Streamlit Components v1 bidirectional bridge (works on Cloud & locally)
+// --------------------------------------------------------------------------
+let _actionSeq = 0;
+function postToStreamlit(type, data = {}) {
+  window.parent.postMessage({ isStreamlitMessage: true, type, ...data }, '*');
+}
+function sendAction(action, payload = {}) {
+  const id = `${Date.now()}-${++_actionSeq}`;
+  postToStreamlit('streamlit:setComponentValue', {
+    value: { id, action, ...payload },
+  });
+  return id;
+}
 
 const DEMO_POS = {
   R1:  { x: -330, y: -10 },
@@ -1270,10 +1172,14 @@ const DEMO_POS = {
 
 const PART_COLORS = ['#22d3ee', '#f59e0b', '#a78bfa', '#f472b6', '#34d399', '#60a5fa'];
 
+let BENCH_META = [];
+let initialized = false;
+let pendingAckId = null;
+
 const state = {
-  topoKey: BOOT.defaultTopo,
-  topos: { ...BOOT.topologies },
-  bench: BOOT.bench || { source: 'test/bench.py · Bench', items: {} },
+  topoKey: '',
+  topos: {},
+  bench: { source: 'test/bench.py · Bench', items: {} },
   tab: 'routing',
   algo: 'dijkstra',
   src: '',
@@ -1312,21 +1218,6 @@ const fmtNum = v => {
 };
 const pairKey = (a, b) => [a, b].sort().join('||');
 const getTopo = () => state.topos[state.topoKey];
-
-async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: ctrl.signal });
-  } finally {
-    clearTimeout(tid);
-  }
-}
-
-function errMsg(err) {
-  if (err && err.name === 'AbortError') return 'Request timed out waiting for Python backend.';
-  return `Local Python API error: ${(err && err.message) ? err.message : 'unreachable'}`;
-}
 
 let toastTimer = null;
 function showToast(msg, isOk = false) {
@@ -1412,6 +1303,7 @@ function initPositions(topo) {
 
 function renderTopBar() {
   const topo = getTopo();
+  if (!topo) return;
   const sel = document.getElementById('topoSelect');
   sel.innerHTML = Object.keys(state.topos).map(k => {
     const suffix = state.topos[k].isSample ? ' (sample)' : '';
@@ -1433,67 +1325,55 @@ function renderTopBar() {
     pPill + lPill;
 }
 
-async function computeRoute() {
+function computeRoute() {
   const topo = getTopo();
+  if (!topo || !state.src || !state.dst) return;
   const cacheKey = `${state.src}||${state.dst}||${state.algo}`;
   const urlPath = `/api/route?topo=${encodeURIComponent(state.topoKey)}&src=${encodeURIComponent(state.src)}&dst=${encodeURIComponent(state.dst)}&algo=${encodeURIComponent(state.algo)}`;
 
-  try {
-    const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`);
-    const data = await resp.json();
-    if (!resp.ok) {
-      showToast(data.error || 'Route error');
-      setInspector('GET', urlPath, resp.status, 0, data);
-      return;
-    }
-    state.routeResult = data;
-    topo.routes[cacheKey] = data;
-    setInspector('GET', urlPath, 200, data.ms, data);
-  } catch (err) {
-    const cached = topo.routes ? topo.routes[cacheKey] : null;
-    if (cached) {
-      state.routeResult = cached;
-      setInspector('GET', urlPath, 200, cached.ms, cached);
-    } else {
-      showToast(errMsg(err));
-      return;
-    }
+  const cached = topo.routes && topo.routes[cacheKey];
+  if (cached) {
+    state.routeResult = cached;
+    state.showPath = true;
+    document.getElementById('zPath').classList.add('active');
+    setInspector('GET', urlPath, 200, cached.ms, cached);
+    renderCanvas();
+    if (state.tab === 'routing') renderSidebar();
+    return;
   }
-  state.showPath = true;
-  document.getElementById('zPath').classList.add('active');
-  renderCanvas();
-  if (state.tab === 'routing') renderSidebar();
+
+  pendingAckId = sendAction('route', {
+    topo: state.topoKey,
+    src: state.src,
+    dst: state.dst,
+    algo: state.algo,
+  });
 }
 
-async function loadRoutingTable(deviceName) {
+function loadRoutingTable(deviceName) {
   const topo = getTopo();
+  if (!topo) return;
   const urlPath = `/api/routing-table?topo=${encodeURIComponent(state.topoKey)}&router=${encodeURIComponent(deviceName)}`;
   state.tableNotice = '';
-  try {
-    const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`);
-    const data = await resp.json();
-    if (!resp.ok) {
-      state.tableNotice = data.error || `${deviceName} is not a router`;
-      setInspector('GET', urlPath, resp.status, 0, data);
-      if (state.tab === 'routing') renderSidebar();
-      return;
-    }
-    topo.tables[deviceName] = data;
+
+  if (topo.tables && topo.tables[deviceName]) {
+    const data = topo.tables[deviceName];
     state.tableRouter = deviceName;
     setInspector('GET', urlPath, 200, data.ms, data);
-  } catch (err) {
-    if (topo.tables && topo.tables[deviceName]) {
-      state.tableRouter = deviceName;
-      setInspector('GET', urlPath, 200, topo.tables[deviceName].ms, topo.tables[deviceName]);
-    } else {
-      state.tableNotice = errMsg(err);
-    }
+    if (state.tab === 'routing') renderSidebar();
+    return;
   }
-  if (state.tab === 'routing') renderSidebar();
+
+  pendingAckId = sendAction('table', {
+    topo: state.topoKey,
+    router: deviceName,
+  });
 }
 
-async function runPacketSimulation() {
-  const requests = state.pktBatch.length > 0 ? state.pktBatch.map(r => [r.src, r.dst]) : [[state.pktSrc, state.pktDst]];
+function runPacketSimulation() {
+  const requests = state.pktBatch.length > 0
+    ? state.pktBatch.map(r => [r.src, r.dst])
+    : [[state.pktSrc, state.pktDst]];
   const maxTtl = parseInt(state.pktMaxTtl, 10);
   if (isNaN(maxTtl) || maxTtl < 0) {
     state.simError = 'max_ttl must be a non-negative integer';
@@ -1505,89 +1385,27 @@ async function runPacketSimulation() {
   if (state.simTimer) { clearInterval(state.simTimer); state.simTimer = null; }
   renderSidebar();
 
-  const urlPath = '/api/simulate';
-  try {
-    const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        topo: state.topoKey,
-        requests,
-        max_ttl: maxTtl,
-        mode: state.pktMode,
-      }),
-    }, 25000);
-    const data = await resp.json();
-    state.simRunning = false;
-    if (!resp.ok) {
-      state.simError = data.error || 'Simulation failed';
-      setInspector('POST', urlPath, resp.status, 0, data);
-      renderSidebar();
-      return;
-    }
-    state.simData = data;
-    state.simCursor = data.events.length > 0 ? 1 : 0;
-    setInspector('POST', urlPath, 200, data.ms, {
-      mode: data.mode,
-      max_ttl: data.max_ttl,
-      events: data.events,
-      delivered: data.delivered,
-      dropped: data.dropped,
-    });
-    renderSidebar();
-    renderCanvas();
-  } catch (err) {
-    state.simRunning = false;
-    state.simError = errMsg(err);
-    renderSidebar();
-  }
+  pendingAckId = sendAction('simulate', {
+    topo: state.topoKey,
+    requests,
+    max_ttl: maxTtl,
+    mode: state.pktMode,
+  });
 }
 
-async function runSingleBench(key, rerun = false) {
-  if (state.benchRunningKey) return false;
+function runSingleBench(key, rerun = false) {
+  if (state.benchRunningKey || state.benchRunAll) return;
   state.benchRunningKey = key;
   renderSidebar();
-  const urlPath = `/api/bench?key=${encodeURIComponent(key)}&rerun=${rerun ? '1' : '0'}`;
-  try {
-    const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`, {}, 60000);
-    const data = await resp.json();
-    state.benchRunningKey = null;
-    if (!resp.ok) {
-      showToast(data.error || 'Benchmark failed');
-      setInspector('GET', urlPath, resp.status, 0, data);
-      renderSidebar();
-      return false;
-    }
-    state.bench.source = data.source;
-    state.bench.items[key] = data.item;
-    setInspector('GET', urlPath, 200, data.item.elapsedMs || 0, {
-      source: data.source,
-      key: data.item.key,
-      meanRatio: data.item.meanRatio,
-      theoryMean: data.item.theoryMean,
-      rows: data.item.rows,
-    });
-    renderSidebar();
-    return true;
-  } catch (err) {
-    state.benchRunningKey = null;
-    showToast(errMsg(err));
-    renderSidebar();
-    return false;
-  }
+  pendingAckId = sendAction('bench', { key, rerun });
 }
 
-async function runAllBenchmarks() {
-  if (state.benchRunAll || state.benchRunningKey) return;
+function runAllBenchmarks() {
+  if (state.benchRunningKey || state.benchRunAll) return;
   state.benchRunAll = true;
+  state.benchRunningKey = 'all';
   renderSidebar();
-  for (const m of BENCH_META) {
-    state.benchActive = m.key;
-    const ok = await runSingleBench(m.key, true);
-    if (!ok) break;
-  }
-  state.benchRunAll = false;
-  renderSidebar();
+  pendingAckId = sendAction('bench_all', {});
 }
 
 function getActiveQueuesFromSim() {
@@ -1606,9 +1424,10 @@ function getActiveQueuesFromSim() {
 }
 
 function renderSidebar() {
+  const topo = getTopo();
+  if (!topo) return;
   document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
   const body = document.getElementById('sideBody');
-  const topo = getTopo();
   const devOpts = cur => topo.devices.map(d => `<option value="${esc(d.name)}" ${d.name === cur ? 'selected' : ''}>${esc(d.name)} · ${esc(d.type)}</option>`).join('');
 
   if (state.tab === 'routing') {
@@ -1622,7 +1441,7 @@ function renderSidebar() {
 
     body.innerHTML = `
       <div>
-        <div class="sec-hdr"><span>Path query</span><span class="sec-sub">backend API</span></div>
+        <div class="sec-hdr"><span>Path query</span><span class="sec-sub">Python backend</span></div>
         <div class="row-srcdst" style="margin-top:8px">
           <div><label class="field-lbl">Source</label><select class="ctrl-select" id="srcSel">${devOpts(state.src)}</select></div>
           <button class="btn-swap" id="swapBtn" title="Swap" type="button">⇄</button>
@@ -1901,13 +1720,13 @@ function renderSidebar() {
   else if (state.tab === 'bench') {
     const items = state.bench.items || {};
     const activeMeta = BENCH_META.find(m => m.key === state.benchActive) || BENCH_META[0];
-    const cur = items[activeMeta.key] || null;
-    const isRunningThis = state.benchRunningKey === activeMeta.key;
+    const cur = activeMeta ? (items[activeMeta.key] || null) : null;
+    const isRunningThis = state.benchRunningKey === (activeMeta && activeMeta.key) || state.benchRunAll;
 
     let chartHtml = '';
     let tblHtml = '';
-    if (isRunningThis) {
-      chartHtml = `<div class="bench-placeholder">Running ${esc(activeMeta.label)} via Python Bench...</div>`;
+    if (isRunningThis && activeMeta) {
+      chartHtml = `<div class="bench-placeholder">Running ${state.benchRunAll ? 'all 6 benchmarks' : esc(activeMeta.label)} via Python Bench...</div>`;
     } else if (cur) {
       const tblRows = cur.rows.map(r => {
         const delta = (r.ratio !== null && r.theory !== null) ? (r.ratio - r.theory) : null;
@@ -1930,7 +1749,7 @@ function renderSidebar() {
             <tbody>${tblRows}</tbody>
           </table>
         </div>`;
-    } else {
+    } else if (activeMeta) {
       chartHtml = `<div class="bench-placeholder">Not run yet — click Run ${esc(activeMeta.short)} below.</div>`;
     }
 
@@ -1942,7 +1761,7 @@ function renderSidebar() {
         </div>
         <div class="bench-pills" style="margin:10px 0">
           ${BENCH_META.map(m => `
-            <button class="bpill ${m.key===activeMeta.key?'active':''}" data-b="${esc(m.key)}" type="button">
+            <button class="bpill ${activeMeta && m.key===activeMeta.key?'active':''}" data-b="${esc(m.key)}" type="button">
               <span class="bdot" style="background:${m.color}"></span>${esc(m.short)}
             </button>
           `).join('')}
@@ -1951,8 +1770,8 @@ function renderSidebar() {
       </div>
 
       <div class="row-2">
-        <button class="btn-ghost" id="runOneBenchBtn" type="button" ${state.benchRunningKey?'disabled':''}>
-          ${isRunningThis ? 'Running...' : (cur ? '↻ Re-run' : '▷ Run')} ${esc(activeMeta.short)}
+        <button class="btn-ghost" id="runOneBenchBtn" type="button" ${state.benchRunningKey||state.benchRunAll?'disabled':''}>
+          ${isRunningThis && !state.benchRunAll ? 'Running...' : (cur ? '↻ Re-run' : '▷ Run')} ${activeMeta ? esc(activeMeta.short) : ''}
         </button>
         <button class="btn-ghost" id="runAllBenchBtn" type="button" ${state.benchRunningKey||state.benchRunAll?'disabled':''}>
           ${state.benchRunAll ? 'Running all...' : 'Run All (6)'}
@@ -1987,12 +1806,14 @@ function renderSidebar() {
       btn.onclick = () => {
         state.benchActive = btn.dataset.b;
         renderSidebar();
-        if (!state.bench.items[state.benchActive] && !state.benchRunningKey) {
+        if (!state.bench.items[state.benchActive] && !state.benchRunningKey && !state.benchRunAll) {
           runSingleBench(state.benchActive, false);
         }
       };
     });
-    document.getElementById('runOneBenchBtn').onclick = () => runSingleBench(activeMeta.key, true);
+    if (activeMeta) {
+      document.getElementById('runOneBenchBtn').onclick = () => runSingleBench(activeMeta.key, true);
+    }
     document.getElementById('runAllBenchBtn').onclick = runAllBenchmarks;
   }
 }
@@ -2042,7 +1863,7 @@ function buildBenchSvg(series) {
   </svg>`;
 }
 
-/* Lightweight SVG Canvas (no feGaussianBlur shaders, no idle animation) */
+/* Lightweight SVG Canvas */
 const svg = document.getElementById('netSvg');
 const viewport = document.getElementById('viewport');
 const edgeLayer = document.getElementById('edgeLayer');
@@ -2088,6 +1909,7 @@ function switchSvgIcon(color) {
 
 function renderCanvas() {
   const topo = getTopo();
+  if (!topo) return;
   const r = state.routeResult;
   const path = (state.showPath && r && r.path) ? r.path : [];
   const pathPairs = new Set();
@@ -2319,6 +2141,7 @@ function activateTopology(key) {
   if (state.simTimer) { clearInterval(state.simTimer); state.simTimer = null; }
   state.topoKey = key;
   const topo = getTopo();
+  if (!topo) return;
   const names = topo.devices.map(d => d.name);
   const routers = topo.devices.filter(d => d.type === 'ROUTER').map(d => d.name);
 
@@ -2351,8 +2174,6 @@ function activateTopology(key) {
       state.routeResult.ms,
       state.routeResult,
     );
-  } else if (state.src && state.dst) {
-    computeRoute();
   }
 }
 
@@ -2361,32 +2182,9 @@ document.getElementById('fileInput').onchange = ev => {
   const file = ev.target.files[0];
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = async () => {
+  reader.onload = () => {
     const text = String(reader.result || '');
-    const urlPath = '/api/upload';
-    try {
-      const resp = await fetchWithTimeout(`${BOOT.apiBase}${urlPath}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename: file.name, text }),
-      }, 25000);
-      const data = await resp.json();
-      if (!resp.ok) {
-        showToast(data.error || 'Invalid network file');
-        setInspector('POST', urlPath, resp.status, 0, data);
-        return;
-      }
-      state.topos[file.name] = data.topology;
-      activateTopology(file.name);
-      setInspector('POST', urlPath, 200, data.ms, {
-        filename: file.name,
-        devices: data.topology.devices.length,
-        links: data.topology.links.length,
-      });
-      showToast(`Loaded ${file.name} via load_network()`, true);
-    } catch (err) {
-      showToast(errMsg(err));
-    }
+    pendingAckId = sendAction('upload', { filename: file.name, text });
     ev.target.value = '';
   };
   reader.readAsText(file);
@@ -2397,18 +2195,320 @@ document.querySelectorAll('.nav-tab').forEach(btn => {
   btn.onclick = () => {
     state.tab = btn.dataset.tab;
     renderSidebar();
-    if (state.tab === 'bench' && !state.bench.items[state.benchActive] && !state.benchRunningKey) {
+    if (state.tab === 'bench' && !state.bench.items[state.benchActive] && !state.benchRunningKey && !state.benchRunAll) {
       runSingleBench(state.benchActive, false);
     }
   };
 });
-window.addEventListener('resize', fitView);
+window.addEventListener('resize', () => {
+  postToStreamlit('streamlit:setFrameHeight', { height: window.innerHeight || 900 });
+  fitView();
+});
 
-activateTopology(BOOT.defaultTopo);
+// Receive Python state & action responses from Streamlit
+window.addEventListener('message', event => {
+  const data = event.data;
+  if (!data || data.type !== 'streamlit:render') return;
+  const args = data.args || {};
+
+  if (args.benchMeta) BENCH_META = args.benchMeta;
+  if (args.topos) state.topos = args.topos;
+  if (args.bench) state.bench = args.bench;
+
+  if (!initialized) {
+    initialized = true;
+    activateTopology(args.defaultTopo || Object.keys(state.topos)[0]);
+    postToStreamlit('streamlit:setFrameHeight', { height: window.innerHeight || 900 });
+    return;
+  }
+
+  const ack = args.ack;
+  if (ack && ack.id && ack.id === pendingAckId) {
+    pendingAckId = null;
+
+    if (ack.action === 'upload') {
+      if (ack.ok && ack.payload && ack.payload.filename) {
+        activateTopology(ack.payload.filename);
+        setInspector('POST', '/api/upload', 200, ack.ms, ack.payload);
+        showToast(`Loaded ${ack.payload.filename} via load_network()`, true);
+      } else {
+        setInspector('POST', '/api/upload', 400, ack.ms, { error: ack.error || 'Invalid network file' });
+        showToast(ack.error || 'Invalid network file');
+      }
+      return;
+    }
+
+    if (ack.action === 'simulate') {
+      state.simRunning = false;
+      if (ack.ok && ack.payload) {
+        state.simData = ack.payload;
+        state.simCursor = ack.payload.events.length > 0 ? 1 : 0;
+        state.simError = '';
+        setInspector('POST', '/api/simulate', 200, ack.ms, {
+          mode: ack.payload.mode,
+          max_ttl: ack.payload.max_ttl,
+          events: ack.payload.events,
+          delivered: ack.payload.delivered,
+          dropped: ack.payload.dropped,
+        });
+      } else {
+        state.simError = ack.error || 'Simulation failed';
+        setInspector('POST', '/api/simulate', 400, ack.ms, { error: state.simError });
+      }
+      renderSidebar();
+      renderCanvas();
+      return;
+    }
+
+    if (ack.action === 'route') {
+      const urlPath = `/api/route?topo=${encodeURIComponent(state.topoKey)}&src=${encodeURIComponent(state.src)}&dst=${encodeURIComponent(state.dst)}&algo=${encodeURIComponent(state.algo)}`;
+      if (ack.ok && ack.payload) {
+        state.routeResult = ack.payload;
+        state.showPath = true;
+        document.getElementById('zPath').classList.add('active');
+        const topo = getTopo();
+        if (topo) topo.routes[`${state.src}||${state.dst}||${state.algo}`] = ack.payload;
+        setInspector('GET', urlPath, 200, ack.ms, ack.payload);
+        renderCanvas();
+      } else {
+        showToast(ack.error || 'Route error');
+        setInspector('GET', urlPath, 400, ack.ms, { error: ack.error || 'Route error' });
+      }
+      if (state.tab === 'routing') renderSidebar();
+      return;
+    }
+
+    if (ack.action === 'table') {
+      if (ack.ok && ack.payload) {
+        const topo = getTopo();
+        if (topo) topo.tables[ack.payload.router] = ack.payload;
+        state.tableRouter = ack.payload.router;
+        state.tableNotice = '';
+        setInspector(
+          'GET',
+          `/api/routing-table?topo=${encodeURIComponent(state.topoKey)}&router=${encodeURIComponent(ack.payload.router)}`,
+          200,
+          ack.ms,
+          ack.payload,
+        );
+      } else {
+        state.tableNotice = ack.error || 'Selected device is not a router';
+        setInspector('GET', '/api/routing-table', 400, ack.ms, { error: state.tableNotice });
+      }
+      if (state.tab === 'routing') renderSidebar();
+      return;
+    }
+
+    if (ack.action === 'bench' || ack.action === 'bench_all') {
+      state.benchRunningKey = null;
+      state.benchRunAll = false;
+      if (ack.ok && ack.payload) {
+        setInspector('GET', `/api/bench?action=${ack.action}`, 200, ack.ms, ack.payload);
+        if (ack.action === 'bench_all') showToast('All 6 benchmarks completed via Python backend', true);
+      } else {
+        setInspector('GET', `/api/bench?action=${ack.action}`, 400, ack.ms, { error: ack.error || 'Benchmark failed' });
+        showToast(ack.error || 'Benchmark failed');
+      }
+      renderSidebar();
+      return;
+    }
+  }
+});
+
+// Announce readiness to Streamlit
+postToStreamlit('streamlit:componentReady', { apiVersion: 1 });
+postToStreamlit('streamlit:setFrameHeight', { height: window.innerHeight || 900 });
 </script>
 </body>
 </html>
 """
 
-payload = json.dumps(BOOTSTRAP).replace("</", "<\\/")
-components.html(APP_HTML.replace("__BOOTSTRAP_DATA__", payload), height=900, scrolling=False)
+# Write component asset safely into temp folder (never clutters git repo)
+_UI_DIR = os.path.join(tempfile.gettempdir(), "netsim_ele331_component_v4")
+os.makedirs(_UI_DIR, exist_ok=True)
+_HTML_PATH = os.path.join(_UI_DIR, "index.html")
+_existing_html = None
+if os.path.isfile(_HTML_PATH):
+    with open(_HTML_PATH, encoding="utf-8") as _rf:
+        _existing_html = _rf.read()
+if _existing_html != APP_HTML:
+    with open(_HTML_PATH, "w", encoding="utf-8") as _wf:
+        _wf.write(APP_HTML)
+
+
+@st.cache_resource
+def _get_netsim_component(ui_dir):
+    return components.declare_component("netsim_ele331_ui", path=ui_dir)
+
+
+_netsim_ui = _get_netsim_component(_UI_DIR)
+
+# --------------------------------------------------------------------------
+# Initialize session state (persists uploaded topologies, sim & benchmarks)
+# --------------------------------------------------------------------------
+_disc_topos, _disc_texts, _disc_errors = _discover_topologies_cached(_data_files_signature())
+
+if "topos" not in st.session_state:
+    st.session_state.topos = dict(_disc_topos)
+    st.session_state.texts = dict(_disc_texts)
+    st.session_state.active_topo = next(iter(_disc_topos.keys()))
+else:
+    for _k, _v in _disc_topos.items():
+        if _k not in st.session_state.topos:
+            st.session_state.topos[_k] = _v
+            st.session_state.texts[_k] = _disc_texts[_k]
+
+if "bench_items" not in st.session_state:
+    st.session_state.bench_items = {}
+    st.session_state.bench_source = "test/bench.py · Bench" if BENCH_CLS is not None else "time.perf_counter"
+
+if "last_action_id" not in st.session_state:
+    st.session_state.last_action_id = None
+
+if "ack" not in st.session_state:
+    st.session_state.ack = None
+
+# --------------------------------------------------------------------------
+# Render component & handle real Python actions returned over WebSocket
+# --------------------------------------------------------------------------
+_event = _netsim_ui(
+    defaultTopo=st.session_state.active_topo,
+    topos=st.session_state.topos,
+    benchMeta=BENCH_META,
+    bench={
+        "source": st.session_state.bench_source,
+        "items": st.session_state.bench_items,
+    },
+    ack=st.session_state.ack,
+    key="netsim_ele331_main",
+    default=None,
+)
+
+if isinstance(_event, dict) and _event.get("id") and _event.get("id") != st.session_state.last_action_id:
+    _aid = _event["id"]
+    _action = str(_event.get("action", ""))
+    st.session_state.last_action_id = _aid
+
+    _ok = False
+    _err = ""
+    _ms = 0.0
+    _payload = None
+
+    try:
+        if _action == "upload":
+            filename = str(_event.get("filename", "uploaded.txt")).strip() or "uploaded.txt"
+            text = str(_event.get("text", ""))
+            t0 = time.perf_counter()
+            topo_obj = _serialize_topology(filename, text, is_sample=False)
+            _ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            st.session_state.topos[filename] = topo_obj
+            st.session_state.texts[filename] = text
+            st.session_state.active_topo = filename
+            _payload = {
+                "filename": filename,
+                "devices": len(topo_obj["devices"]),
+                "links": len(topo_obj["links"]),
+            }
+            _ok = True
+
+        elif _action == "simulate":
+            topo_key = str(_event.get("topo", ""))
+            requests_list = _event.get("requests", [])
+            max_ttl = _event.get("max_ttl", 5)
+            mode = str(_event.get("mode", "cheapest"))
+            if topo_key not in st.session_state.texts:
+                raise ServiceError(f"Unknown topology: {topo_key}")
+            if isinstance(max_ttl, bool) or not isinstance(max_ttl, int):
+                max_ttl = int(max_ttl)
+            t0 = time.perf_counter()
+            with _LOCK:
+                _ensure_loaded_unlocked(topo_key, st.session_state.texts[topo_key])
+                events, delivered, dropped = simulate_packets(requests_list, max_ttl, mode=mode)
+            _ms = round((time.perf_counter() - t0) * 1000.0, 4)
+            _payload = {
+                "mode": mode,
+                "max_ttl": max_ttl,
+                "requests": requests_list,
+                "events": events,
+                "delivered": delivered,
+                "dropped": dropped,
+                "ms": _ms,
+            }
+            _ok = True
+
+        elif _action == "route":
+            topo_key = str(_event.get("topo", ""))
+            src = str(_event.get("src", ""))
+            dst = str(_event.get("dst", ""))
+            algo = str(_event.get("algo", "dijkstra"))
+            if topo_key not in st.session_state.texts:
+                raise ServiceError(f"Unknown topology: {topo_key}")
+            with _LOCK:
+                state = _ensure_loaded_unlocked(topo_key, st.session_state.texts[topo_key])
+                res = _compute_route_unlocked(state, src, dst, algo)
+            st.session_state.topos[topo_key]["routes"][f"{src}||{dst}||{algo}"] = res
+            _ms = res["ms"]
+            _payload = res
+            _ok = True
+
+        elif _action == "table":
+            topo_key = str(_event.get("topo", ""))
+            router = str(_event.get("router", ""))
+            if topo_key not in st.session_state.texts:
+                raise ServiceError(f"Unknown topology: {topo_key}")
+            with _LOCK:
+                state = _ensure_loaded_unlocked(topo_key, st.session_state.texts[topo_key])
+                res = _compute_sorted_routing_table_unlocked(state, router)
+            st.session_state.topos[topo_key]["tables"][router] = res
+            _ms = res["ms"]
+            _payload = res
+            _ok = True
+
+        elif _action == "bench":
+            key = str(_event.get("key", "merge_sort"))
+            rerun = bool(_event.get("rerun", False))
+            if key not in BENCH_SPECS:
+                raise ServiceError(f"Unknown benchmark: {key}")
+            if rerun or key not in st.session_state.bench_items:
+                item = _run_one_bench(key)
+                st.session_state.bench_items[key] = item
+            else:
+                item = st.session_state.bench_items[key]
+            _ms = item["elapsedMs"]
+            _payload = {
+                "source": st.session_state.bench_source,
+                "key": item["key"],
+                "meanRatio": item["meanRatio"],
+                "theoryMean": item["theoryMean"],
+                "rows": item["rows"],
+            }
+            _ok = True
+
+        elif _action == "bench_all":
+            t0 = time.perf_counter()
+            for _bk in BENCH_SPECS.keys():
+                st.session_state.bench_items[_bk] = _run_one_bench(_bk)
+            _ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            _payload = {
+                "source": st.session_state.bench_source,
+                "meanRatios": {k: v["meanRatio"] for k, v in st.session_state.bench_items.items()},
+            }
+            _ok = True
+
+        else:
+            _err = f"Unknown action: {_action}"
+
+    except (ServiceError, ValueError, TypeError) as exc:
+        _err = str(exc)
+    except Exception as exc:
+        _err = str(exc)
+
+    st.session_state.ack = {
+        "id": _aid,
+        "action": _action,
+        "ok": _ok,
+        "error": _err,
+        "ms": _ms,
+        "payload": _payload,
+    }
+    st.rerun()
