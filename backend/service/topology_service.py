@@ -20,7 +20,7 @@ def mst():
     total = 0
 
     for comp in components:
-        local = [-1] * n                      # global index -> index inside this component
+        local = [-1] * n
         for i, v in enumerate(comp):
             local[v] = i
 
@@ -40,7 +40,7 @@ def find_loops():
     state = get_state()
     n = state.directed.V()
 
-    next_hop = [[-1] * n for _ in range(n)]   # next_hop[router][destination]
+    next_hop = [[-1] * n for _ in range(n)]
     for s in range(n):
         dist, parent = dijkstra(state.directed, s)
         for d in range(n):
