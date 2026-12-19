@@ -1343,20 +1343,17 @@ function renderTopBar() {
     return `<option value="${esc(k)}" ${k === state.topoKey ? 'selected' : ''}>${esc(k)}${suffix}</option>`;
   }).join('');
 
-  const pCount = topo.topology.partitions.length;
-  const flFound = topo.topology.findLoops.found;
+   const pCount = topo.topology.partitions.length;
   const pPill = pCount === 1
     ? `<span class="pill ok"><span class="pdot"></span>Connected</span>`
     : `<span class="pill amber"><span class="pdot"></span>${pCount} Partitions</span>`;
-  const lPill = flFound
-    ? `<span class="pill red"><span class="pdot"></span>Forwarding Loop</span>`
-    : `<span class="pill ok"><span class="pdot"></span>No Loops</span>`;
 
   document.getElementById('statusPills').innerHTML =
     `<span class="pill">${topo.devices.length} Devices</span>` +
     `<span class="pill">${topo.links.length} Links</span>` +
-    pPill + lPill;
+    pPill;
 }
+
 
 function computeRoute() {
   const topo = getTopo();
